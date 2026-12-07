@@ -1,3 +1,4 @@
+import { deliveryReflectedInReplica } from "./replica-continuation.mjs";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, renameSync, unlinkSync, openSync, closeSync, fsyncSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -27,11 +28,14 @@ export function createReplicaRecordStore(root, { fault = () => {}, onRead = () =
       renameSync(temp, path);
     } finally { if (existsSync(temp)) unlinkSync(temp); }
   }
+  function indexName(record) {
+    if (!Number.isSafeInteger(record.createdAt) || record.createdAt < 0) throw new Error('invalid replica record timestamp');
+    return String(record.createdAt).padStart(16, '0') + '_' + valid(record.deliveryId) + '.json';
+  }
   function recordOps(kind, record) {
     const { sourceCollaboratorId: source, epoch, deliveryId: id } = record;
-    if (!Number.isSafeInteger(record.createdAt) || record.createdAt < 0) throw new Error('invalid replica record timestamp');
     const recordPath = pathFor(kind, source, epoch, id);
-    const index = `${kind}-index/${scope(source, epoch)}/${String(record.createdAt).padStart(16, '0')}_${valid(id)}.json`;
+    const index = `${kind}-index/${scope(source, epoch)}/${indexName(record)}`;
     const ops = [{ path: recordPath, value: record }, { path: index, value: { deliveryId: id } }];
     const pending = pathFor(kind === 'executions' ? 'running' : 'pending', source, epoch, id);
     ops.push({ path: pending, value: (kind === 'executions' ? (record.state === 'running' || record.awaitingEvidence === true) : !record.acknowledgedAt && !record.rejectedAt) ? { deliveryId: id } : null });
@@ -145,6 +149,19 @@ export function createReplicaRecordStore(root, { fault = () => {}, onRead = () =
       }
       return result;
     },
+    // A receipt changes only this delivery. Its history key is immutable and
+    // an older acknowledgement must never recreate a retired continuation.
+    recordDisposition(delivery, revision) {
+      assertHealthy();
+      const { sourceCollaboratorId: source, epoch, deliveryId: id } = delivery;
+      const key = pathFor('deliveries', source, epoch, id);
+      const continuation = `continuation/${scope(source, epoch)}/${indexName(delivery)}`;
+      operations.push({ path: key, value: delivery }, { path: pathFor('pending', source, epoch, id), value: null });
+      if (delivery.rejectedAt || deliveryReflectedInReplica(delivery, revision)) {
+        operations.push({ path: continuation, value: null });
+      }
+      staged.set(key, structuredClone(delivery));
+    },
     retireContinuation(source, epoch, revision) {
       assertHealthy();
       const prefix = `continuation/${scope(source, epoch)}/`;
@@ -152,9 +169,7 @@ export function createReplicaRecordStore(root, { fault = () => {}, onRead = () =
         .filter(op => op.path.startsWith(prefix) && op.value !== null).map(op => op.path.slice(prefix.length))]);
       for (const name of entries) {
         const delivery = get('deliveries', source, epoch, name.slice(17, -5));
-        const reflected = Number.isSafeInteger(delivery.replicaRevision)
-          ? revision > delivery.replicaRevision : Boolean(delivery.acknowledgedAt);
-        if (reflected) operations.push({ path: `continuation/${scope(source, epoch)}/${name}`, value: null });
+        if (deliveryReflectedInReplica(delivery, revision)) operations.push({ path: `continuation/${scope(source, epoch)}/${name}`, value: null });
       }
     },
     running() {

@@ -75,7 +75,7 @@ for (const point of ['after-journal', 'after-publication']) test(`rejected deliv
   const bad = { ...record(1), sourceConversationId: 'chat', replicaRevision: 1 };
   const good = { ...record(2), sourceConversationId: 'chat', replicaRevision: 1 };
   store.put('deliveries', bad); store.put('deliveries', good); store.commit(store.ledger);
-  store.put('deliveries', { ...bad, rejectedAt: 9 }); armed = true;
+  store.recordDisposition({ ...bad, rejectedAt: 9 }, 1); armed = true;
   assert.throws(() => store.commit(store.ledger), /crash/);
   store = createReplicaRecordStore(root);
   assert.deepEqual(store.pending('deliveries', 'phone', 1).map(x => x.deliveryId), [good.deliveryId]);
@@ -103,4 +103,22 @@ for (const point of ['before-journal', 'after-journal', 'after-publication']) te
   store.put('deliveries', { ...record(2), sourceCollaboratorId: 'other' }); store.commit(ledger);
   assert.equal(store.pending('deliveries', 'phone', 1).length, 1);
   assert.equal(store.pending('deliveries', 'other', 1).length, 1);
+});
+
+test('a receipt reads only its delivery and preserves unrelated continuation history', t => {
+  const reads = [];
+  const store = createReplicaRecordStore(fixture(t), { onRead: path => reads.push(path) });
+  for (let id = 1; id <= 4; id++) {
+    store.put('deliveries', { ...record(id), sourceConversationId: 'chat', replicaRevision: id === 1 ? undefined : 2 });
+  }
+  store.commit(store.ledger);
+  reads.length = 0;
+  for (const id of [1, 2, 3]) {
+    const item = store.get('deliveries', 'phone', 1, 'delivery_' + id);
+    store.recordDisposition({ ...item, acknowledgedAt: 5 }, id === 2 ? 3 : 2);
+    store.commit(store.ledger);
+  }
+  assert.equal(reads.length, 3);
+  assert.deepEqual(store.continuation('phone', 1, 'chat', 24).map(x => x.deliveryId), ['delivery_4', 'delivery_3']);
+  assert.deepEqual(store.pending('deliveries', 'phone', 1).map(x => x.deliveryId), ['delivery_4']);
 });

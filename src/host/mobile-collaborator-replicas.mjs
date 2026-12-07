@@ -292,10 +292,9 @@ export function createMobileCollaboratorReplicaHost({
     if (!delivery.acknowledgedAt && !delivery.rejectedAt) {
       if (rejected) delivery.rejectedAt = now();
       else delivery.acknowledgedAt = now();
+      records.recordDisposition(delivery, replica.revision);
+      saveLedger();
     }
-    records.put("deliveries", delivery);
-    records.retireContinuation(sourceCollaboratorId, epoch, replica.revision);
-    saveLedger();
     return { schema: rejected ? "aru.selfhost.mobile-collaborator-delivery-rejection.v1" : DELIVERY_ACK_SCHEMA, deliveryId };
   }
 

@@ -15,7 +15,7 @@ const MAX_CONTINUED_DELIVERIES = 24;
 function replicaContinuingOwnDeliveries(replica, rule, records) {
   if (!rule.conversationId) return replica;
   const pending = records.continuation(replica.sourceCollaboratorId, replica.epoch, rule.conversationId, MAX_CONTINUED_DELIVERIES)
-    .filter(delivery => !deliveryReflectedInReplica(delivery, replica));
+    .filter(delivery => !deliveryReflectedInReplica(delivery, replica.revision));
   pending.sort((a, b) => a.createdAt - b.createdAt);
   if (pending.length === 0) return replica;
   return {
@@ -39,12 +39,12 @@ function replicaContinuingOwnDeliveries(replica, rule, records) {
   };
 }
 
-function deliveryReflectedInReplica(delivery, replica) {
+function deliveryReflectedInReplica(delivery, revision) {
   // Deliveries recorded before replicaRevision existed fall back to acknowledgement.
-  if (Number.isSafeInteger(delivery.replicaRevision)) return replica.revision > delivery.replicaRevision;
+  if (Number.isSafeInteger(delivery.replicaRevision)) return revision > delivery.replicaRevision;
   return Boolean(delivery.acknowledgedAt);
 }
-return { replicaContinuingOwnDeliveries };
+return { replicaContinuingOwnDeliveries, deliveryReflectedInReplica };
 })();
 
 // src/host/mobile-mcp-transport.mjs
@@ -322,6 +322,7 @@ return { createMobileMCP };
 
 // src/host/replica-record-store.mjs
 const module4 = (() => {
+const { deliveryReflectedInReplica } = module1;
 const { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, renameSync, unlinkSync, openSync, closeSync, fsyncSync, copyFileSync } = node1;
 const { join } = node2;
 const { randomUUID } = node0;
@@ -351,11 +352,14 @@ function createReplicaRecordStore(root, { fault = () => {}, onRead = () => {} } 
       renameSync(temp, path);
     } finally { if (existsSync(temp)) unlinkSync(temp); }
   }
+  function indexName(record) {
+    if (!Number.isSafeInteger(record.createdAt) || record.createdAt < 0) throw new Error('invalid replica record timestamp');
+    return String(record.createdAt).padStart(16, '0') + '_' + valid(record.deliveryId) + '.json';
+  }
   function recordOps(kind, record) {
     const { sourceCollaboratorId: source, epoch, deliveryId: id } = record;
-    if (!Number.isSafeInteger(record.createdAt) || record.createdAt < 0) throw new Error('invalid replica record timestamp');
     const recordPath = pathFor(kind, source, epoch, id);
-    const index = `${kind}-index/${scope(source, epoch)}/${String(record.createdAt).padStart(16, '0')}_${valid(id)}.json`;
+    const index = `${kind}-index/${scope(source, epoch)}/${indexName(record)}`;
     const ops = [{ path: recordPath, value: record }, { path: index, value: { deliveryId: id } }];
     const pending = pathFor(kind === 'executions' ? 'running' : 'pending', source, epoch, id);
     ops.push({ path: pending, value: (kind === 'executions' ? (record.state === 'running' || record.awaitingEvidence === true) : !record.acknowledgedAt && !record.rejectedAt) ? { deliveryId: id } : null });
@@ -469,6 +473,19 @@ function createReplicaRecordStore(root, { fault = () => {}, onRead = () => {} } 
       }
       return result;
     },
+    // A receipt changes only this delivery. Its history key is immutable and
+    // an older acknowledgement must never recreate a retired continuation.
+    recordDisposition(delivery, revision) {
+      assertHealthy();
+      const { sourceCollaboratorId: source, epoch, deliveryId: id } = delivery;
+      const key = pathFor('deliveries', source, epoch, id);
+      const continuation = `continuation/${scope(source, epoch)}/${indexName(delivery)}`;
+      operations.push({ path: key, value: delivery }, { path: pathFor('pending', source, epoch, id), value: null });
+      if (delivery.rejectedAt || deliveryReflectedInReplica(delivery, revision)) {
+        operations.push({ path: continuation, value: null });
+      }
+      staged.set(key, structuredClone(delivery));
+    },
     retireContinuation(source, epoch, revision) {
       assertHealthy();
       const prefix = `continuation/${scope(source, epoch)}/`;
@@ -476,9 +493,7 @@ function createReplicaRecordStore(root, { fault = () => {}, onRead = () => {} } 
         .filter(op => op.path.startsWith(prefix) && op.value !== null).map(op => op.path.slice(prefix.length))]);
       for (const name of entries) {
         const delivery = get('deliveries', source, epoch, name.slice(17, -5));
-        const reflected = Number.isSafeInteger(delivery.replicaRevision)
-          ? revision > delivery.replicaRevision : Boolean(delivery.acknowledgedAt);
-        if (reflected) operations.push({ path: `continuation/${scope(source, epoch)}/${name}`, value: null });
+        if (deliveryReflectedInReplica(delivery, revision)) operations.push({ path: `continuation/${scope(source, epoch)}/${name}`, value: null });
       }
     },
     running() {
@@ -841,10 +856,9 @@ function createMobileCollaboratorReplicaHost({
     if (!delivery.acknowledgedAt && !delivery.rejectedAt) {
       if (rejected) delivery.rejectedAt = now();
       else delivery.acknowledgedAt = now();
+      records.recordDisposition(delivery, replica.revision);
+      saveLedger();
     }
-    records.put("deliveries", delivery);
-    records.retireContinuation(sourceCollaboratorId, epoch, replica.revision);
-    saveLedger();
     return { schema: rejected ? "aru.selfhost.mobile-collaborator-delivery-rejection.v1" : DELIVERY_ACK_SCHEMA, deliveryId };
   }
 

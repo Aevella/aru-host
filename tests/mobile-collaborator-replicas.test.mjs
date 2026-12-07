@@ -548,8 +548,13 @@ test(`saved delivery survives notification failure, restart and duplicate ${disp
   await assert.rejects(host.route({ method: "POST", url: ack,
     body: { epoch: 2, deliveryId: event.turn.deliveryId } }, {}, ack, () => ({})),
     error => error.code === "mobile_replica.epoch_stale");
+  const schedulerFile = join(directory, "mobile-collaborator-replicas", "records-v2", "scheduler.json");
+  let committed;
   for (let index = 0; index < 2; index++) {
     await host.route({ method: "POST", url: ack, body: { epoch: 1, deliveryId: event.turn.deliveryId } }, {}, ack, () => ({}));
+    const inode = statSync(schedulerFile, { bigint: true }).ino;
+    if (index === 0) committed = inode;
+    else assert.equal(inode, committed, "duplicate receipts should not publish another transaction");
   }
   host.stop();
   host = createMobileCollaboratorReplicaHost(options);

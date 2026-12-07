@@ -8,7 +8,7 @@ const MAX_CONTINUED_DELIVERIES = 24;
 export function replicaContinuingOwnDeliveries(replica, rule, records) {
   if (!rule.conversationId) return replica;
   const pending = records.continuation(replica.sourceCollaboratorId, replica.epoch, rule.conversationId, MAX_CONTINUED_DELIVERIES)
-    .filter(delivery => !deliveryReflectedInReplica(delivery, replica));
+    .filter(delivery => !deliveryReflectedInReplica(delivery, replica.revision));
   pending.sort((a, b) => a.createdAt - b.createdAt);
   if (pending.length === 0) return replica;
   return {
@@ -32,8 +32,8 @@ export function replicaContinuingOwnDeliveries(replica, rule, records) {
   };
 }
 
-function deliveryReflectedInReplica(delivery, replica) {
+export function deliveryReflectedInReplica(delivery, revision) {
   // Deliveries recorded before replicaRevision existed fall back to acknowledgement.
-  if (Number.isSafeInteger(delivery.replicaRevision)) return replica.revision > delivery.replicaRevision;
+  if (Number.isSafeInteger(delivery.replicaRevision)) return revision > delivery.replicaRevision;
   return Boolean(delivery.acknowledgedAt);
 }
