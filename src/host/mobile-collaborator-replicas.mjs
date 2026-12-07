@@ -198,35 +198,38 @@ export function createMobileCollaboratorReplicaHost({
     }
     const epoch = positiveInteger(body.epoch, "epoch");
     const revision = nonnegativeInteger(body.revision, "revision");
-    if (executionRevoked(sourceCollaboratorId, epoch)) {
-      throw new HttpError(409, "mobile_replica.epoch_revoked", "mobile collaborator execution grant was revoked");
-    }
     const readerIds = uniqueIds(body.readerHostCollaboratorIds);
     const executorHostCollaboratorId = validatedId(body.executorHostCollaboratorId, "executor collaborator");
     if (!readerIds.includes(executorHostCollaboratorId)) readerIds.push(executorHostCollaboratorId);
-    function checkOwners() {
+    const prepared = body.mcpConnections === undefined ? undefined : mcp.prepare(body.mcpConnections);
+    function admittedSnapshot() {
+      if (executionRevoked(sourceCollaboratorId, epoch)) {
+        throw new HttpError(409, "mobile_replica.epoch_revoked", "mobile collaborator execution grant was revoked");
+      }
+      const current = replicaForId(sourceCollaboratorId, false);
+      if (current && epoch < current.epoch) {
+        throw new HttpError(409, "mobile_replica.epoch_stale", "mobile collaborator execution epoch is stale");
+      }
+      if (current?.epoch === epoch && revision < current.revision) {
+        throw new HttpError(409, "mobile_replica.revision_stale", "mobile collaborator replica revision is stale");
+      }
+      if (current?.epoch === epoch && revision === current.revision && prepared
+          && current.mcp?.fingerprint !== prepared.fingerprint) {
+        throw new HttpError(409, "mobile_replica.revision_conflict", "MCP configuration changed; synchronize a newer revision");
+      }
       for (const collaboratorId of readerIds) collaboratorForId(collaboratorId);
+      return current;
     }
-    checkOwners();
-    const sealedMCP = body.mcpConnections === undefined ? undefined
-      : await mcp.seal(sourceCollaboratorId, epoch, body.mcpConnections);
-    if (sealedMCP) {
+    let current = admittedSnapshot();
+    let sealedMCP;
+    if (prepared) {
+      sealedMCP = await mcp.seal(sourceCollaboratorId, epoch, prepared, current?.epoch === epoch ? current.mcp : undefined);
+      // Credential IO yields. Reacquire live scheduling and authorization state.
       requireDevice();
-      checkOwners();
+      current = admittedSnapshot();
     }
-    // Credential IO yields. Read scheduling truth only after it completes, so a
-    // timer settling an occurrence cannot be overwritten by a pre-await snapshot.
-    if (executionRevoked(sourceCollaboratorId, epoch)) throw new HttpError(409, "mobile_replica.epoch_revoked", "execution grant was revoked");
-    const current = replicaForId(sourceCollaboratorId, false);
-    if (current && epoch < current.epoch) {
-      throw new HttpError(409, "mobile_replica.epoch_stale", "mobile collaborator execution epoch is stale");
-    }
-    if (current && epoch === current.epoch && revision < current.revision) {
-      throw new HttpError(409, "mobile_replica.revision_stale", "mobile collaborator replica revision is stale");
-    }
-    if (current && epoch === current.epoch && revision === current.revision) {
-      if (sealedMCP) {
-        if (current.mcp?.fingerprint !== sealedMCP.fingerprint) throw new HttpError(409, "mobile_replica.revision_conflict", "MCP configuration changed; synchronize a newer revision");
+    if (current?.epoch === epoch && revision === current.revision) {
+      if (sealedMCP && sealedMCP !== current.mcp) {
         const previous = current.mcp;
         current.mcp = sealedMCP; // Same content can repair a lost/corrupt derived encryption key.
         try { saveLedger(); } catch (error) { current.mcp = previous; throw error; }

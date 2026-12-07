@@ -8,7 +8,7 @@ export function createMobileMCP({ secretStore, connect = createMobileMCPTranspor
   const observations = new Map();
   const active = new Map();
   const account = (id, epoch) => `mobile_mcp_${digest(`${id}/${epoch}`)}`;
-  async function seal(id, epoch, connections) {
+  function prepare(connections) {
     if (!Array.isArray(connections)) throw new Error("mcpConnections must be an array");
     const ids = new Set();
     for (const config of connections) {
@@ -16,8 +16,11 @@ export function createMobileMCP({ secretStore, connect = createMobileMCPTranspor
       ids.add(config.id);
     }
     const plain = canonical(connections);
-    const fingerprint = digest(plain);
-    if (!connections.length) return { fingerprint, count: 0 };
+    return { plain, fingerprint: digest(plain), count: connections.length };
+  }
+  async function seal(id, epoch, { plain, fingerprint, count }, previous) {
+    const matches = previous?.fingerprint === fingerprint && previous.count === count;
+    if (!count) return matches ? previous : { fingerprint, count: 0 };
     let encoded;
     try { encoded = await secretStore.read(account(id, epoch)); }
     catch {
@@ -27,21 +30,30 @@ export function createMobileMCP({ secretStore, connect = createMobileMCPTranspor
       encoded = null;
     }
     if (!encoded || Buffer.from(encoded, "base64").length !== 32) { encoded = randomBytes(32).toString("base64"); await secretStore.write(account(id, epoch), encoded); }
+    if (matches) {
+      // A fingerprint alone cannot prove the key and ciphertext still work.
+      try {
+        if (decrypt(id, epoch, previous, encoded) === plain) return previous;
+      } catch { /* Rebuild the damaged projection from the complete phone snapshot. */ }
+    }
     const key = Buffer.from(encoded, "base64"), nonce = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", key, nonce);
     cipher.setAAD(Buffer.from(account(id, epoch)));
     const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
-    return { fingerprint, count: connections.length, nonce: nonce.toString("base64"),
+    return { fingerprint, count, nonce: nonce.toString("base64"),
       tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") };
   }
   async function open(replica) {
     if (!replica.mcp?.count) return [];
     const key = await secretStore.read(account(replica.sourceCollaboratorId, replica.epoch));
     if (!key) throw new Error("MCP credentials unavailable; synchronize again from the phone");
-    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64"), Buffer.from(replica.mcp.nonce, "base64"));
-    decipher.setAAD(Buffer.from(account(replica.sourceCollaboratorId, replica.epoch)));
-    decipher.setAuthTag(Buffer.from(replica.mcp.tag, "base64"));
-    return JSON.parse(Buffer.concat([decipher.update(Buffer.from(replica.mcp.ciphertext, "base64")), decipher.final()]));
+    return JSON.parse(decrypt(replica.sourceCollaboratorId, replica.epoch, replica.mcp, key));
+  }
+  function decrypt(id, epoch, sealed, key) {
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64"), Buffer.from(sealed.nonce, "base64"));
+    decipher.setAAD(Buffer.from(account(id, epoch)));
+    decipher.setAuthTag(Buffer.from(sealed.tag, "base64"));
+    return Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext, "base64")), decipher.final()]).toString("utf8");
   }
   function invalidate(id) {
     for (const entry of active.get(id) ?? []) entry.abort();
@@ -134,5 +146,5 @@ export function createMobileMCP({ secretStore, connect = createMobileMCPTranspor
       throw new Error(`${config.name}: MCP invocation failed or was interrupted. The remote action may have completed; check its result before repeating a write. Repair the connection and start a new attempt. No automatic replay was performed.`);
     }
   }
-  return { seal, catalog, call, invalidate, remove, status: id => observations.get(id) ?? [] };
+  return { prepare, seal, catalog, call, invalidate, remove, status: id => observations.get(id) ?? [] };
 }

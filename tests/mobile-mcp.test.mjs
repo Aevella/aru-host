@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, chmodSync, readdirSync } from "node:fs";
+import { statSync, mkdtempSync, rmSync, readFileSync, writeFileSync, chmodSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
@@ -263,4 +263,45 @@ test("retired executor cannot receive a grant after credential IO", async t => {
   retired = false;
   await f.put(body([]));
   assert.equal(f.host.hasExecutionGrant("host"), true);
+});
+
+test("unchanged phone retries reuse authenticated MCP state without publishing a checkpoint", async t => {
+  for (const connections of [[], [connection()]]) {
+    const f = setup(t);
+    const receipt = await f.put(body(connections));
+    const file = join(f.root, "mobile-collaborator-replicas", "records-v2", "scheduler.json");
+    const before = statSync(file, { bigint: true }).ino;
+    for (let i = 0; i < 10; i++) {
+      assert.deepEqual(await f.put(body(connections)), receipt);
+      assert.equal(statSync(file, { bigint: true }).ino, before);
+    }
+  }
+});
+
+test("stale and conflicting phone snapshots cannot touch credential storage", async t => {
+  let reads = 0, writes = 0;
+  const f = setup(t, { secretStore: {
+    async read() { reads++; return null; },
+    async write() { writes++; },
+  } });
+  await f.put(body([connection()], 2, 2));
+  reads = writes = 0;
+  await assert.rejects(f.put(body()), { code: "mobile_replica.epoch_stale" });
+  await assert.rejects(f.put(body([connection()], 1, 2)), { code: "mobile_replica.revision_stale" });
+  await assert.rejects(f.put(body([connection("changed")], 2, 2)), { code: "mobile_replica.revision_conflict" });
+  assert.deepEqual({ reads, writes }, { reads: 0, writes: 0 });
+});
+
+test("same revision repairs corrupt ciphertext even with a matching fingerprint", async t => {
+  const f = setup(t);
+  await f.put(body());
+  const path = join(f.root, "mobile-collaborator-replicas", "records-v2", "scheduler.json");
+  const scheduler = JSON.parse(readFileSync(path, "utf8"));
+  scheduler.replicas[0].mcp.ciphertext = "AAAA";
+  writeFileSync(path, JSON.stringify(scheduler));
+  f.restart();
+  await f.put(body());
+  f.restart();
+  await f.host.runDue();
+  assert.ok((await f.host.mcpTools(f.identity())).some(item => item.mobileMCP));
 });

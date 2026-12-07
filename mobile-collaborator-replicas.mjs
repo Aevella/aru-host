@@ -189,7 +189,7 @@ function createMobileMCP({ secretStore, connect = createMobileMCPTransport() }) 
   const observations = new Map();
   const active = new Map();
   const account = (id, epoch) => `mobile_mcp_${digest(`${id}/${epoch}`)}`;
-  async function seal(id, epoch, connections) {
+  function prepare(connections) {
     if (!Array.isArray(connections)) throw new Error("mcpConnections must be an array");
     const ids = new Set();
     for (const config of connections) {
@@ -197,8 +197,11 @@ function createMobileMCP({ secretStore, connect = createMobileMCPTransport() }) 
       ids.add(config.id);
     }
     const plain = canonical(connections);
-    const fingerprint = digest(plain);
-    if (!connections.length) return { fingerprint, count: 0 };
+    return { plain, fingerprint: digest(plain), count: connections.length };
+  }
+  async function seal(id, epoch, { plain, fingerprint, count }, previous) {
+    const matches = previous?.fingerprint === fingerprint && previous.count === count;
+    if (!count) return matches ? previous : { fingerprint, count: 0 };
     let encoded;
     try { encoded = await secretStore.read(account(id, epoch)); }
     catch {
@@ -208,21 +211,30 @@ function createMobileMCP({ secretStore, connect = createMobileMCPTransport() }) 
       encoded = null;
     }
     if (!encoded || Buffer.from(encoded, "base64").length !== 32) { encoded = randomBytes(32).toString("base64"); await secretStore.write(account(id, epoch), encoded); }
+    if (matches) {
+      // A fingerprint alone cannot prove the key and ciphertext still work.
+      try {
+        if (decrypt(id, epoch, previous, encoded) === plain) return previous;
+      } catch { /* Rebuild the damaged projection from the complete phone snapshot. */ }
+    }
     const key = Buffer.from(encoded, "base64"), nonce = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", key, nonce);
     cipher.setAAD(Buffer.from(account(id, epoch)));
     const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
-    return { fingerprint, count: connections.length, nonce: nonce.toString("base64"),
+    return { fingerprint, count, nonce: nonce.toString("base64"),
       tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") };
   }
   async function open(replica) {
     if (!replica.mcp?.count) return [];
     const key = await secretStore.read(account(replica.sourceCollaboratorId, replica.epoch));
     if (!key) throw new Error("MCP credentials unavailable; synchronize again from the phone");
-    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64"), Buffer.from(replica.mcp.nonce, "base64"));
-    decipher.setAAD(Buffer.from(account(replica.sourceCollaboratorId, replica.epoch)));
-    decipher.setAuthTag(Buffer.from(replica.mcp.tag, "base64"));
-    return JSON.parse(Buffer.concat([decipher.update(Buffer.from(replica.mcp.ciphertext, "base64")), decipher.final()]));
+    return JSON.parse(decrypt(replica.sourceCollaboratorId, replica.epoch, replica.mcp, key));
+  }
+  function decrypt(id, epoch, sealed, key) {
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64"), Buffer.from(sealed.nonce, "base64"));
+    decipher.setAAD(Buffer.from(account(id, epoch)));
+    decipher.setAuthTag(Buffer.from(sealed.tag, "base64"));
+    return Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext, "base64")), decipher.final()]).toString("utf8");
   }
   function invalidate(id) {
     for (const entry of active.get(id) ?? []) entry.abort();
@@ -315,7 +327,7 @@ function createMobileMCP({ secretStore, connect = createMobileMCPTransport() }) 
       throw new Error(`${config.name}: MCP invocation failed or was interrupted. The remote action may have completed; check its result before repeating a write. Repair the connection and start a new attempt. No automatic replay was performed.`);
     }
   }
-  return { seal, catalog, call, invalidate, remove, status: id => observations.get(id) ?? [] };
+  return { prepare, seal, catalog, call, invalidate, remove, status: id => observations.get(id) ?? [] };
 }
 return { createMobileMCP };
 })();
@@ -762,35 +774,38 @@ function createMobileCollaboratorReplicaHost({
     }
     const epoch = positiveInteger(body.epoch, "epoch");
     const revision = nonnegativeInteger(body.revision, "revision");
-    if (executionRevoked(sourceCollaboratorId, epoch)) {
-      throw new HttpError(409, "mobile_replica.epoch_revoked", "mobile collaborator execution grant was revoked");
-    }
     const readerIds = uniqueIds(body.readerHostCollaboratorIds);
     const executorHostCollaboratorId = validatedId(body.executorHostCollaboratorId, "executor collaborator");
     if (!readerIds.includes(executorHostCollaboratorId)) readerIds.push(executorHostCollaboratorId);
-    function checkOwners() {
+    const prepared = body.mcpConnections === undefined ? undefined : mcp.prepare(body.mcpConnections);
+    function admittedSnapshot() {
+      if (executionRevoked(sourceCollaboratorId, epoch)) {
+        throw new HttpError(409, "mobile_replica.epoch_revoked", "mobile collaborator execution grant was revoked");
+      }
+      const current = replicaForId(sourceCollaboratorId, false);
+      if (current && epoch < current.epoch) {
+        throw new HttpError(409, "mobile_replica.epoch_stale", "mobile collaborator execution epoch is stale");
+      }
+      if (current?.epoch === epoch && revision < current.revision) {
+        throw new HttpError(409, "mobile_replica.revision_stale", "mobile collaborator replica revision is stale");
+      }
+      if (current?.epoch === epoch && revision === current.revision && prepared
+          && current.mcp?.fingerprint !== prepared.fingerprint) {
+        throw new HttpError(409, "mobile_replica.revision_conflict", "MCP configuration changed; synchronize a newer revision");
+      }
       for (const collaboratorId of readerIds) collaboratorForId(collaboratorId);
+      return current;
     }
-    checkOwners();
-    const sealedMCP = body.mcpConnections === undefined ? undefined
-      : await mcp.seal(sourceCollaboratorId, epoch, body.mcpConnections);
-    if (sealedMCP) {
+    let current = admittedSnapshot();
+    let sealedMCP;
+    if (prepared) {
+      sealedMCP = await mcp.seal(sourceCollaboratorId, epoch, prepared, current?.epoch === epoch ? current.mcp : undefined);
+      // Credential IO yields. Reacquire live scheduling and authorization state.
       requireDevice();
-      checkOwners();
+      current = admittedSnapshot();
     }
-    // Credential IO yields. Read scheduling truth only after it completes, so a
-    // timer settling an occurrence cannot be overwritten by a pre-await snapshot.
-    if (executionRevoked(sourceCollaboratorId, epoch)) throw new HttpError(409, "mobile_replica.epoch_revoked", "execution grant was revoked");
-    const current = replicaForId(sourceCollaboratorId, false);
-    if (current && epoch < current.epoch) {
-      throw new HttpError(409, "mobile_replica.epoch_stale", "mobile collaborator execution epoch is stale");
-    }
-    if (current && epoch === current.epoch && revision < current.revision) {
-      throw new HttpError(409, "mobile_replica.revision_stale", "mobile collaborator replica revision is stale");
-    }
-    if (current && epoch === current.epoch && revision === current.revision) {
-      if (sealedMCP) {
-        if (current.mcp?.fingerprint !== sealedMCP.fingerprint) throw new HttpError(409, "mobile_replica.revision_conflict", "MCP configuration changed; synchronize a newer revision");
+    if (current?.epoch === epoch && revision === current.revision) {
+      if (sealedMCP && sealedMCP !== current.mcp) {
         const previous = current.mcp;
         current.mcp = sealedMCP; // Same content can repair a lost/corrupt derived encryption key.
         try { saveLedger(); } catch (error) { current.mcp = previous; throw error; }
