@@ -476,7 +476,7 @@ export function createCollaboratorConversationHost({
           onNotification: (method, params) => acceptsResult() && handleNotification(conversation, method, params, workspace),
           onApproval: (request) => acceptsResult() ? requestDriverApproval(conversation, collaborator, request) : request.respond({ decision: "cancel" }),
           onToolCall: (params) => execution.tool(() => handleToolCall(conversation, collaborator, tools, params, execution, turn)),
-          onDisconnect: (error) => acceptsResult() && interruptConversation(conversation, error.message),
+          onDisconnect: (error) => acceptsResult() && settleTurn(conversation, "interrupted", error.message),
         },
       }));
       if (!acceptsResult()) return;
@@ -488,7 +488,7 @@ export function createCollaboratorConversationHost({
         saveConversation(conversation);
       }
     } catch (error) {
-      if (acceptsResult()) failConversation(conversation, safeFailure(error));
+      if (acceptsResult()) settleTurn(conversation, "failed", safeFailure(error));
     }
   }
 
@@ -526,9 +526,9 @@ export function createCollaboratorConversationHost({
     }
     if (method === "turn/completed") {
       const status = params.turn?.status ?? "failed";
-      if (status === "completed") completeConversation(conversation);
-      else if (status === "interrupted") interruptConversation(conversation, "回合已中断");
-      else failConversation(conversation, params.turn?.error?.message ?? "Codex 回合失败");
+      if (status === "completed") settleTurn(conversation, "completed");
+      else if (status === "interrupted") settleTurn(conversation, "interrupted", "回合已中断");
+      else settleTurn(conversation, "failed", params.turn?.error?.message ?? "Codex 回合失败");
     }
   }
 
@@ -731,7 +731,7 @@ export function createCollaboratorConversationHost({
     const stop = (execution ? execution.stop(activeDrivers.get(key)) : Promise.resolve()).then(() => {
       if (conversation.activeTurn !== turn || !ACTIVE_STATES.has(turn.state)) return;
       turn.cancellation.status = "confirmed";
-      interruptConversation(conversation, "用户取消了这次回合");
+      settleTurn(conversation, "interrupted", "用户取消了这次回合");
     });
     try { await waitForTurnStop(stop, cancellationWaitMs); }
     catch (error) {
@@ -841,7 +841,7 @@ export function createCollaboratorConversationHost({
             if (expired) saveConversation(conversation);
             continue;
           }
-          interruptConversation(conversation, "Aru Host 重启后保留了历史，但没有重复执行未完成的动作");
+          settleTurn(conversation, "interrupted", "Aru Host 重启后保留了历史，但没有重复执行未完成的动作");
         } catch (error) {
           console.error("Aru Host conversation recovery skipped", collaboratorId,
             ID.test(conversation.conversationId ?? "") ? conversation.conversationId : "invalid-id", error.message);
@@ -886,47 +886,22 @@ export function createCollaboratorConversationHost({
     return changed;
   }
 
-  function completeConversation(conversation) {
-    const turn = conversation.activeTurn;
-    if (!turn) return;
-    turn.state = "completed";
-    turn.completedAt = now();
-    expireApprovals(conversation, turn.turnId);
-    message(conversation, turn.assistantMessageId).status = "completed";
-    appendEvent(conversation, "turn.completed", { turnId: turn.turnId });
-    touch(conversation, null);
-    saveConversation(conversation);
-    emitTurnSettled(conversation, turn, "completed", null);
-    clearActiveConversation(conversation);
-  }
-
-  function failConversation(conversation, failure) {
+  function settleTurn(conversation, outcome, failure = null) {
     const turn = conversation.activeTurn;
     if (!turn || !ACTIVE_STATES.has(turn.state)) return;
-    turn.state = "failed";
+    turn.state = outcome;
     turn.completedAt = now();
     expireApprovals(conversation, turn.turnId);
-    turn.failure = failure;
-    message(conversation, turn.assistantMessageId).status = "failed";
-    appendEvent(conversation, "turn.failed", { turnId: turn.turnId, message: failure });
+    const event = { turnId: turn.turnId };
+    if (outcome !== "completed") {
+      turn.failure = failure;
+      event.message = failure;
+    }
+    message(conversation, turn.assistantMessageId).status = outcome;
+    appendEvent(conversation, `turn.${outcome}`, event);
     touch(conversation, null);
     saveConversation(conversation);
-    emitTurnSettled(conversation, turn, "failed", failure);
-    clearActiveConversation(conversation);
-  }
-
-  function interruptConversation(conversation, failure) {
-    const turn = conversation.activeTurn;
-    if (!turn || !ACTIVE_STATES.has(turn.state)) return;
-    turn.state = "interrupted";
-    turn.completedAt = now();
-    expireApprovals(conversation, turn.turnId);
-    turn.failure = failure;
-    message(conversation, turn.assistantMessageId).status = "interrupted";
-    appendEvent(conversation, "turn.interrupted", { turnId: turn.turnId, message: failure });
-    touch(conversation, null);
-    saveConversation(conversation);
-    emitTurnSettled(conversation, turn, "interrupted", failure);
+    emitTurnSettled(conversation, turn, outcome, failure);
     clearActiveConversation(conversation);
   }
 

@@ -347,7 +347,7 @@ export function createCollaboratorHost({
 
   function driverInventory() {
     const providerInventory = providerProfiles.inventory();
-    const drivers = driverInventoryWithoutExecution(providerInventory).drivers;
+    const drivers = projectDrivers(providerInventory);
     const execution = driverStatus(drivers, providerInventory);
     return {
       schema: DRIVER_INVENTORY_SCHEMA,
@@ -708,21 +708,19 @@ export function createCollaboratorHost({
     return { enabled: true, status: localDriverRunning ? "running" : "ready" };
   }
 
-  function driverInventoryWithoutExecution(providerInventory = providerProfiles.inventory()) {
+  function projectDrivers(providerInventory) {
     const probes = new Map(state.agentDriverProbes.map((probe) => [probe.id, probe]));
-    return {
-      drivers: [
-        ...LOCAL_DRIVER_DEFINITIONS.map((definition) => ({
-          ...publicDriverDefinition(definition),
-          ...(probes.get(definition.id) ?? unavailableProbe(definition, null)),
-          executesTurns: driverExecutesTurns(definition.id),
-        })),
-        { ...apiDriverInventory(providerInventory), executesTurns: true },
-      ],
-    };
+    return [
+      ...LOCAL_DRIVER_DEFINITIONS.map((definition) => ({
+        ...publicDriverDefinition(definition),
+        ...(probes.get(definition.id) ?? unavailableProbe(definition, null)),
+        executesTurns: driverExecutesTurns(definition.id),
+      })),
+      { ...apiDriverInventory(providerInventory), executesTurns: true },
+    ];
   }
 
-  function apiDriverInventory(inventory = providerProfiles.inventory()) {
+  function apiDriverInventory(inventory) {
     const configured = inventory.profiles.filter((profile) => providerProfileCanAttempt(profile));
     const ready = configured.filter((profile) => profile.health === "ready");
     return {
@@ -753,7 +751,7 @@ export function createCollaboratorHost({
   function collaboratorProjection() {
     const providerInventory = providerProfiles.inventory();
     return {
-      drivers: driverInventoryWithoutExecution(providerInventory).drivers,
+      drivers: projectDrivers(providerInventory),
       providerProfiles: new Map(providerInventory.profiles.map((profile) => [profile.profileId, profile])),
     };
   }

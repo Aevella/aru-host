@@ -2413,6 +2413,62 @@ return { load: loadState, save: saveState };
 return { createHostStateStore };
 })();
 
+// src/server/http-transport.mjs
+const module13 = (() => {
+class HttpError extends Error {
+  constructor(status, code, message, { issues = [], recovery = null } = {}) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.issues = issues;
+    this.recovery = recovery;
+  }
+}
+
+function sendJSON(res, status, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(body),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function sendEmpty(res, status, extraHeaders = {}) {
+  res.writeHead(status, { "content-length": "0", ...extraHeaders });
+  res.end();
+}
+
+function readRawBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > limit) {
+        reject(new HttpError(413, "package.too_large", "body exceeds limit"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+async function readJSONBody(req, limit) {
+  const raw = await readRawBody(req, limit);
+  try {
+    return JSON.parse(raw.toString("utf8"));
+  } catch {
+    throw new HttpError(400, "body.invalid_json", "body is not JSON");
+  }
+}
+return { HttpError, sendJSON, sendEmpty, readRawBody, readJSONBody };
+})();
+
 const { pairingTokenFailure } = module1;
 const { createContainerReadiness } = module2;
 const { resolveHostAddress } = module3;
@@ -2495,15 +2551,7 @@ const {
 const { createAPNsCredentialStore, createAPNsPushHost } = node18;
 const { createWakeBridge } = node19;
 
-class HttpError extends Error {
-  constructor(status, code, message, { issues = [], recovery = null } = {}) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    this.issues = issues;
-    this.recovery = recovery;
-  }
-}
+const { HttpError, sendJSON, sendEmpty, readRawBody, readJSONBody } = module13;
 
 const args = parseArgs(process.argv.slice(2));
 const configuredDataDir = expandHome(args["data-dir"] ?? "~/.aru-selfhost-stub");
@@ -3298,46 +3346,4 @@ function safeEqual(a, b) {
 
 function log(message) {
   console.log(`[${new Date().toISOString()}] ${message}`);
-}
-
-function sendJSON(res, status, payload, extraHeaders = {}) {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    "content-type": "application/json",
-    "content-length": Buffer.byteLength(body),
-    ...extraHeaders,
-  });
-  res.end(body);
-}
-
-function sendEmpty(res, status, extraHeaders = {}) {
-  res.writeHead(status, { "content-length": "0", ...extraHeaders });
-  res.end();
-}
-
-function readRawBody(req, limit) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on("data", (chunk) => {
-      total += chunk.length;
-      if (total > limit) {
-        reject(new HttpError(413, "package.too_large", "body exceeds limit"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
-  });
-}
-
-async function readJSONBody(req, limit) {
-  const raw = await readRawBody(req, limit);
-  try {
-    return JSON.parse(raw.toString("utf8"));
-  } catch {
-    throw new HttpError(400, "body.invalid_json", "body is not JSON");
-  }
 }

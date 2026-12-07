@@ -80,15 +80,7 @@ import {
 import { createAPNsCredentialStore, createAPNsPushHost } from "../../apns-push.mjs";
 import { createWakeBridge } from "../../wake-bridge.mjs";
 
-class HttpError extends Error {
-  constructor(status, code, message, { issues = [], recovery = null } = {}) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    this.issues = issues;
-    this.recovery = recovery;
-  }
-}
+import { HttpError, sendJSON, sendEmpty, readRawBody, readJSONBody } from "./http-transport.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const configuredDataDir = expandHome(args["data-dir"] ?? "~/.aru-selfhost-stub");
@@ -883,46 +875,4 @@ function safeEqual(a, b) {
 
 function log(message) {
   console.log(`[${new Date().toISOString()}] ${message}`);
-}
-
-function sendJSON(res, status, payload, extraHeaders = {}) {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    "content-type": "application/json",
-    "content-length": Buffer.byteLength(body),
-    ...extraHeaders,
-  });
-  res.end(body);
-}
-
-function sendEmpty(res, status, extraHeaders = {}) {
-  res.writeHead(status, { "content-length": "0", ...extraHeaders });
-  res.end();
-}
-
-function readRawBody(req, limit) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on("data", (chunk) => {
-      total += chunk.length;
-      if (total > limit) {
-        reject(new HttpError(413, "package.too_large", "body exceeds limit"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
-  });
-}
-
-async function readJSONBody(req, limit) {
-  const raw = await readRawBody(req, limit);
-  try {
-    return JSON.parse(raw.toString("utf8"));
-  } catch {
-    throw new HttpError(400, "body.invalid_json", "body is not JSON");
-  }
 }

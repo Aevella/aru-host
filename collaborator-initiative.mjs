@@ -294,53 +294,37 @@ export function createCollaboratorInitiativeHost({
       touch(initiative, actorDeviceId);
       save(initiative);
     } catch (error) {
-      settleFailure(initiative, rule, safeFailure(error));
+      settleAttempt(initiative, rule, { outcome: "failed", failure: safeFailure(error) });
     }
   }
 
   function settle(event) {
     const ruleId = event?.turn?.ruleId;
     if (!RULE_ID.test(String(ruleId ?? ""))) return;
-    let initiative;
-    initiative = load(event.collaborator.collaboratorId);
+    const initiative = load(event.collaborator.collaboratorId);
     const rule = initiative.rules.find((item) => item.ruleId === ruleId);
     if (!rule?.runningAt) return;
     if (event.turn.createdAt != null && event.turn.createdAt < rule.runningAt) return;
-    if (event.outcome === "completed") {
-      rule.runningAt = null;
-      rule.deliveryCount += 1;
-      rule.lastDeliveredAt = event.turn.completedAt ?? now();
-      rule.lastFailure = null;
-      rule.updatedAt = now();
-      touch(initiative, null);
-      save(initiative);
-    } else {
-      settleFailure(initiative, rule, event.failure ?? "主动回合没有完成");
-    }
+    settleAttempt(initiative, rule, event, "主动回合没有完成");
   }
 
   function reconcileRunning(initiative) {
     for (const rule of initiative.rules) {
       if (!rule.runningAt) continue;
       const result = executionOutcome(initiative.collaboratorId, rule);
-      if (!result) continue;
-      rule.runningAt = null;
-      if (result.outcome === "completed") {
-        rule.deliveryCount += 1;
-        rule.lastDeliveredAt = result.turn.completedAt ?? now();
-        rule.lastFailure = null;
-      } else {
-        rule.lastFailure = result.failure ?? "主动回合已结束，未完成回复";
-      }
-      rule.updatedAt = now();
-      touch(initiative, null);
-      save(initiative);
+      if (result) settleAttempt(initiative, rule, result, "主动回合已结束，未完成回复");
     }
   }
 
-  function settleFailure(initiative, rule, failure) {
+  function settleAttempt(initiative, rule, result, fallback) {
     rule.runningAt = null;
-    rule.lastFailure = failure;
+    if (result.outcome === "completed") {
+      rule.deliveryCount += 1;
+      rule.lastDeliveredAt = result.turn.completedAt ?? now();
+      rule.lastFailure = null;
+    } else {
+      rule.lastFailure = result.failure ?? fallback;
+    }
     rule.updatedAt = now();
     touch(initiative, null);
     save(initiative);

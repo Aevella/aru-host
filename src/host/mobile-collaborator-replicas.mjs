@@ -1,3 +1,4 @@
+import { replicaContinuingOwnDeliveries } from "./replica-continuation.mjs";
 export const replicaStorageVersion = 2;
 import { createMobileMCP } from "./mobile-mcp.mjs";
 import { createReplicaRecordStore } from "./replica-record-store.mjs";
@@ -22,7 +23,6 @@ const DELIVERY_ACK_SCHEMA = "aru.selfhost.mobile-collaborator-delivery-ack.v1";
 const ID = /^[A-Za-z0-9_-]+$/;
 
 // Bounds the Host's own not-yet-synced messages added to one turn's context.
-const MAX_CONTINUED_DELIVERIES = 24;
 
 export function createMobileCollaboratorReplicaHost({
   dataDir,
@@ -504,7 +504,7 @@ export function createMobileCollaboratorReplicaHost({
     try {
       const executor = collaboratorForId(replica.executorHostCollaboratorId);
       activeExecutions.add(executionKey(replica.sourceCollaboratorId, replica.epoch, deliveryId));
-      trigger(executor, replicaContinuingOwnDeliveries(replica, rule), rule, deliveryId);
+      trigger(executor, replicaContinuingOwnDeliveries(replica, rule, records), rule, deliveryId);
     } catch (error) {
       activeExecutions.delete(executionKey(replica.sourceCollaboratorId, replica.epoch, deliveryId));
       rule.inFlightDeliveryId = null;
@@ -517,44 +517,6 @@ export function createMobileCollaboratorReplicaHost({
       log(`mobile collaborator proactive trigger failed: ${error?.message ?? error}`);
       saveLedger();
     }
-  }
-
-  // While the phone has not uploaded a replica that includes the Host's own
-  // earlier deliveries (it may be offline for hours), the next turn continues
-  // from them instead of from a context where they never happened. They carry
-  // the id the phone imports them under, so the phone still appends each
-  // delivery right after the previous one.
-  function replicaContinuingOwnDeliveries(replica, rule) {
-    if (!rule.conversationId) return replica;
-    const pending = records.continuation(replica.sourceCollaboratorId, replica.epoch, rule.conversationId, MAX_CONTINUED_DELIVERIES)
-      .filter(delivery => !deliveryReflectedInReplica(delivery, replica));
-    pending.sort((a, b) => a.createdAt - b.createdAt);
-    if (pending.length === 0) return replica;
-    return {
-      ...replica,
-      conversations: replica.conversations.map((conversation) => {
-        if (conversation.conversationId !== rule.conversationId) return conversation;
-        const known = new Set(conversation.messages.map((message) => message.messageId));
-        const continued = pending
-          .map((delivery) => ({
-            messageId: `hostmessage_${delivery.deliveryId}`,
-            role: "assistant",
-            content: delivery.assistantContent,
-            createdAt: delivery.createdAt,
-            updatedAt: delivery.createdAt,
-          }))
-          .filter((message) => !known.has(message.messageId));
-        if (continued.length === 0) return conversation;
-        const messages = [...conversation.messages, ...continued];
-        return { ...conversation, messages, baseMessageId: messages.at(-1).messageId };
-      }),
-    };
-  }
-
-  function deliveryReflectedInReplica(delivery, replica) {
-    // Deliveries recorded before replicaRevision existed fall back to acknowledgement.
-    if (Number.isSafeInteger(delivery.replicaRevision)) return replica.revision > delivery.replicaRevision;
-    return Boolean(delivery.acknowledgedAt);
   }
 
   async function settle(event, notify = true) {
