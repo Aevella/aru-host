@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.39.3
+
+- Journal streamed replies and reuse conversation summaries for lists and attachment requests.
+- Protect concurrent edits, approvals and active turns across cancellation and deletion.
+- Scope phone receipts to one delivery and reuse verified encrypted MCP snapshots.
+- Improve recovery, backup retention and notification isolation.
+- See [upgrade instructions and verification boundaries](docs/releases/0.39.3.md).
+
 ## 0.39.2
 
 - Keep deleted computer collaborators out of Console lists, counts and detail refreshes while retaining synchronization tombstones and saved data.
