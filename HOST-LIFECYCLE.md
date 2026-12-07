@@ -690,3 +690,13 @@ records leave the files intact. Restart interrupts the turn without replaying
 external work. Preserve both files together for backup. Before downgrading
 to an older binary, drain turns and recover outstanding tails with this version.
 See tests/conversation-stream-storage.test.mjs for recovery and sync evidence.
+
+## Notification isolation
+
+The result hint and Live Activity delivery start independently. The activity
+only owns a completion alert in the absence of a result registration. Both
+hosted messages and relayed replies use the same relay transport. It reuses
+the original id and encrypted envelope on network errors and HTTP 502–504,
+with a ten-second attempt deadline and at most two retries. A revoked device,
+replaced route or acknowledged result stops further attempts. The provider
+request is never replayed. See tests/relay-notification-recovery.test.mjs.

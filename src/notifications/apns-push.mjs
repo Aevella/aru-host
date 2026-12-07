@@ -242,6 +242,50 @@ export function createAPNsPushHost({
     };
   }
 
+  // Only retry the authenticated, idempotent hint. Never rerun model work.
+  async function deliverRelay(registration, requestId, notificationRoute, preview, needed = () => true) {
+    const { routeId, wakeToken } = registration.relay;
+    const key = registration.previewPublicKey;
+    const current = () => activeRegistrations().includes(registration) && needed()
+      && registration.relay?.routeId === routeId && registration.relay.wakeToken === wakeToken
+      && registration.previewPublicKey === key;
+    const url = new URL(`/aru/v1/wake-relay/routes/${routeId}/requests`, relayBaseURL);
+    const body = JSON.stringify({ schema: "aru.wake-relay.request.v1", requestId, notificationRoute,
+      sealedPreview: sealNotificationPreview(key, preview) });
+    const delays = [0, 500, 2000];
+    for (const [index, delay] of delays.entries()) {
+      const last = index === delays.length - 1;
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (!current()) return false;
+      let response;
+      try {
+        response = await fetchImpl(url, {
+          method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
+          headers: { "content-type": "application/json", authorization: `Bearer ${wakeToken}` }, body,
+        });
+      } catch (error) {
+        if (!current()) return false;
+        if (last) throw error;
+        continue;
+      }
+      if (response.status !== 202) {
+        await response.body?.cancel();
+        if (!current()) return false;
+        if (!last && [502, 503, 504].includes(response.status)) continue;
+        throw new Error(`notification relay HTTP ${response.status}`);
+      }
+      const receipt = await response.json();
+      if (!current()) return false;
+      if (receipt?.schema !== "aru.wake-relay.receipt.v1" || receipt.requestId !== requestId || receipt.accepted !== true)
+        throw new Error("notification relay returned an invalid receipt");
+      return true;
+    }
+  }
+
+  async function deliverTurnNotifications(turn) {
+    await Promise.all([deliverConversationTurnRelayUpdate(turn), deliverConversationTurnRelayResult(turn)]);
+  }
+
   async function deliverHostedCollaboratorTurn(event) {
     const isHosted = event?.turn?.source === "proactive";
     const isMobileReplica = event?.turn?.source === "mobile-replica-proactive";
@@ -289,19 +333,7 @@ export function createAPNsPushHost({
       registration.lastAttemptAt = now();
       try {
         if (registration.relay && relayBaseURL) {
-          const url = new URL(`/aru/v1/wake-relay/routes/${registration.relay.routeId}/requests`, relayBaseURL);
-          const response = await fetchImpl(url, {
-            method: "POST", redirect: "error",
-            headers: { "content-type": "application/json", authorization: `Bearer ${registration.relay.wakeToken}` },
-            body: JSON.stringify({ schema: "aru.wake-relay.request.v1", requestId: messageId,
-              notificationRoute: payload.route,
-              sealedPreview: sealNotificationPreview(registration.previewPublicKey, payload) }),
-          });
-          if (response.status !== 202) throw new Error(`notification relay HTTP ${response.status}`);
-          const receipt = await response.json();
-          if (receipt?.schema !== "aru.wake-relay.receipt.v1" || receipt.requestId !== messageId || receipt.accepted !== true) {
-            throw new Error("notification relay returned an invalid receipt");
-          }
+          if (!await deliverRelay(registration, messageId, payload.route, payload)) return;
         } else {
           if (!credentials) throw new Error("APNs provider credentials are unavailable");
           await sendPush({ credentials, registration, payload });
@@ -352,20 +384,10 @@ export function createAPNsPushHost({
       registration.lastAttemptAt = now();
       try {
         if (registration.relay && relayBaseURL) {
-          const url = new URL(`/aru/v1/wake-relay/routes/${registration.relay.routeId}/requests`, relayBaseURL);
-          const response = await fetchImpl(url, {
-            method: "POST", redirect: "error",
-            headers: { "content-type": "application/json", authorization: `Bearer ${registration.relay.wakeToken}` },
-            body: JSON.stringify({ schema: "aru.wake-relay.request.v1", requestId: turn.turnId,
-              notificationRoute: route,
-              sealedPreview: sealNotificationPreview(registration.previewPublicKey, {
-                title: turn.notificationTitle, body: turn.notificationPreview, route }) }),
-          });
-          if (response.status !== 202) throw new Error(`notification relay HTTP ${response.status}`);
-          const receipt = await response.json();
-          if (receipt?.schema !== "aru.wake-relay.receipt.v1" || receipt.requestId !== turn.turnId || receipt.accepted !== true) {
-            throw new Error("notification relay returned an invalid receipt");
-          }
+          if (!await deliverRelay(registration, turn.turnId, route, {
+            title: turn.notificationTitle, body: turn.notificationPreview, route,
+          }, () => !state.conversationTurns?.some(item => item.turnId === turn.turnId
+            && item.deviceId === turn.deviceId && item.acknowledgedAt))) return;
         } else {
           if (!credentials) throw new Error("APNs provider credentials are unavailable");
           await sendPush({ credentials, registration, payload: succeeded
@@ -396,6 +418,9 @@ export function createAPNsPushHost({
         && item.conversationId === turn.conversationId,
     );
     if (registrations.length === 0) return;
+    const hasResultNotification = activeRegistrations().some(
+      (item) => item.deviceId === turn.deviceId,
+    );
     let credentials;
     try {
       credentials = await readCredentials();
@@ -408,9 +433,6 @@ export function createAPNsPushHost({
     const phase = terminal ? "complete" : turn.providerStatus === null ? "thinking" : "responding";
     // The result notification owns the visible completion alert when the phone
     // has a push registration. Ending its Live Activity must not alert it again.
-    const hasResultNotification = activeRegistrations().some(
-      (item) => item.deviceId === turn.deviceId,
-    );
     await Promise.all(registrations.map(async (registration) => {
       if (!terminal && registration.lastPhase === phase) return;
       registration.lastAttemptAt = now();
@@ -531,6 +553,7 @@ export function createAPNsPushHost({
   return {
     route,
     deliverHostedCollaboratorTurn,
+    deliverTurnNotifications,
     deliverConversationTurnRelayUpdate,
     deliverConversationTurnRelayResult,
     publicStatus,
