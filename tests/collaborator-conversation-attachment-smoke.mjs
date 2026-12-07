@@ -58,9 +58,12 @@ const attachmentId = admitted.body.attachmentId;
 const uploaded = await rawUpload(`${base()}/${conversationId}/attachments/${attachmentId}/content`, bytes);
 assert.equal(uploaded.body.state, "ready");
 
-const accepted = await call("POST", `${base()}/${conversationId}/messages`, {
+const sending = call("POST", `${base()}/${conversationId}/messages`, {
   clientRequestId: "request_attachment", text: "", attachmentIds: [attachmentId],
 });
+await assert.rejects(call("DELETE", `${base()}/${conversationId}/attachments/${attachmentId}`),
+  (error) => error.code === "attachment.bound");
+const accepted = await sending;
 assert.equal(accepted.status, 202);
 assert.equal(accepted.body.messages[0].content, "📎 hello.txt");
 assert.equal(accepted.body.messages[0].attachments[0].state, "bound");

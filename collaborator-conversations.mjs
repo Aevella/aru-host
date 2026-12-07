@@ -653,7 +653,7 @@ function createCollaboratorConversationAttachmentHost({
   });
   cleanupUnbound();
 
-  async function route(req, res, { suffix, collaboratorId, conversationId, device, conversation }) {
+  async function route(req, res, { suffix, collaboratorId, conversationId, device, currentConversation }) {
     if (suffix === "/attachments" && req.method === "POST") {
       const body = await readJSONBody(req, 64 * 1024);
       sendJSON(res, 201, createUpload(collaboratorId, conversationId, body, device));
@@ -673,7 +673,7 @@ function createCollaboratorConversationAttachmentHost({
       return true;
     }
     if (!match[2] && req.method === "DELETE") {
-      if (record.messageId || conversation.messages.some((message) =>
+      if (record.messageId || currentConversation().messages.some((message) =>
         (message.attachments ?? []).some((attachment) => attachment.attachmentId === attachmentId))) {
         throw new HttpError(409, "attachment.bound", "bound attachment cannot be deleted independently");
       }
@@ -1337,16 +1337,19 @@ function createCollaboratorConversationHost({
       sendJSON(res, 200, syncProjection(value, publicConversation(value, false), version, after));
       return true;
     }
-    const conversation = loadConversation(collaborator.collaboratorId, conversationId);
+    // Body reads yield to competing writes. Take the snapshot only once the
+    // input is ready, then validate and commit without another await.
+    const current = () => loadConversation(collaborator.collaboratorId, conversationId);
     if (suffix === "/messages" && req.method === "GET") {
-      sendJSON(res, 200, messagePage(conversation, query.get("before"), HttpError));
+      sendJSON(res, 200, messagePage(current(), query.get("before"), HttpError));
       return true;
     }
 
     if (suffix.startsWith("/attachments")) {
+      current(); // Validate the owner before accepting attachment data.
       try {
         if (await attachments.route(req, res, {
-          suffix, collaboratorId: collaborator.collaboratorId, conversationId, device, conversation,
+          suffix, collaboratorId: collaborator.collaboratorId, conversationId, device, currentConversation: current,
         })) return true;
       } catch (error) {
         if (error instanceof HttpError) throw error;
@@ -1356,16 +1359,18 @@ function createCollaboratorConversationHost({
 
     if (!suffix && ["PUT", "DELETE"].includes(req.method)) {
       const body = await readJSONBody(req, 64 * 1024);
+      const conversation = current();
       mutateConversationLifecycle({ conversation, body, deleting: req.method === "DELETE",
         deviceId: device.deviceId, now, save: saveConversation, HttpError });
       sendJSON(res, 200, wireConversation(publicConversation(conversation, true), req));
       return true;
     }
     if (!suffix && req.method === "GET") {
-      sendJSON(res, 200, wireConversation(publicConversation(conversation, true), req));
+      sendJSON(res, 200, wireConversation(publicConversation(current(), true), req));
       return true;
     }
     if (suffix === "/events" && req.method === "GET") {
+      const conversation = current();
       const after = eventCursor(req.url);
       sendJSON(res, 200, {
         schema: EVENTS_SCHEMA,
@@ -1378,14 +1383,14 @@ function createCollaboratorConversationHost({
     }
     if (suffix === "/messages" && req.method === "POST") {
       const body = await readJSONBody(req, 256 * 1024);
-      sendJSON(res, 202, wireConversation(clientInput(() => enqueueMessage(conversation, collaborator, body, device)), req));
+      sendJSON(res, 202, wireConversation(clientInput(() => enqueueMessage(current(), collaborator, body, device)), req));
       return true;
     }
     const approvalMatch = suffix.match(/^\/approvals\/([^/]+)$/);
     if (approvalMatch && req.method === "POST") {
       const body = await readJSONBody(req, 64 * 1024);
       sendJSON(res, 200, wireConversation(clientInput(() => resolveApproval(
-        conversation,
+        current(),
         validatedId(approvalMatch[1], "approval"),
         body,
         device,
@@ -1395,7 +1400,7 @@ function createCollaboratorConversationHost({
     const cancelMatch = suffix.match(/^\/turns\/([^/]+)\/cancel$/);
     if (cancelMatch && req.method === "POST") {
       sendJSON(res, 202, wireConversation(await cancelTurn(
-        conversation,
+        current(),
         clientInput(() => validatedId(cancelMatch[1], "turn")),
         device,
       ), req));

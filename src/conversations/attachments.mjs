@@ -49,7 +49,7 @@ export function createCollaboratorConversationAttachmentHost({
   });
   cleanupUnbound();
 
-  async function route(req, res, { suffix, collaboratorId, conversationId, device, conversation }) {
+  async function route(req, res, { suffix, collaboratorId, conversationId, device, currentConversation }) {
     if (suffix === "/attachments" && req.method === "POST") {
       const body = await readJSONBody(req, 64 * 1024);
       sendJSON(res, 201, createUpload(collaboratorId, conversationId, body, device));
@@ -69,7 +69,7 @@ export function createCollaboratorConversationAttachmentHost({
       return true;
     }
     if (!match[2] && req.method === "DELETE") {
-      if (record.messageId || conversation.messages.some((message) =>
+      if (record.messageId || currentConversation().messages.some((message) =>
         (message.attachments ?? []).some((attachment) => attachment.attachmentId === attachmentId))) {
         throw new HttpError(409, "attachment.bound", "bound attachment cannot be deleted independently");
       }

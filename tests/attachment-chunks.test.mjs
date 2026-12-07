@@ -19,7 +19,7 @@ function fixture(t) {
     req.method = method; req.headers = {};
     const res = {};
     assert.equal(await host.route(req, res, { suffix, collaboratorId: "col", conversationId: "conv",
-      device: { deviceId }, conversation: { messages: [] } }), true);
+      device: { deviceId }, currentConversation: () => ({ messages: [] }) }), true);
     return res.body;
   }
   const admit = () => call("POST", "/attachments", { clientUploadId: "draft", filename: "data.bin",

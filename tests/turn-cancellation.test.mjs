@@ -72,3 +72,34 @@ test('initiative recovery reads the matching execution and never adopts an older
   assert.equal(f.host.initiativeOutcome('a', rule).outcome, 'interrupted');
   assert.equal(f.host.initiativeOutcome('a', { ...rule, runningAt: c.activeTurn.createdAt + 1 }).outcome, 'failed');
 });
+
+test('concurrent messages cannot overwrite an accepted turn', async t => {
+  const f = fixture(t);
+  const path = await f.conversation();
+  const first = f.send(path, 'first');
+  await assert.rejects(f.send(path, 'second'), { code: 'conversation.turn_active' });
+  const current = await f.call('GET', path);
+  assert.equal(current.activeTurn.turnId, (await first).activeTurn.turnId);
+  assert.equal(f.queue.length, 1);
+});
+
+test('a concurrent rename cannot roll back an accepted message', async t => {
+  const f = fixture(t);
+  const path = await f.conversation();
+  const { revision } = await f.call('GET', path);
+  const first = f.send(path, 'first');
+  await assert.rejects(f.call('PUT', path, { expectedRevision: revision, title: 'Changed' }),
+    { code: 'conversation.revision_conflict' });
+  assert.equal((await f.call('GET', path)).activeTurn.turnId, (await first).activeTurn.turnId);
+});
+
+test('a late message cannot reopen an archived conversation', async t => {
+  const f = fixture(t);
+  const path = await f.conversation();
+  const { revision } = await f.call('GET', path);
+  const archived = f.call('DELETE', path, { expectedRevision: revision });
+  await assert.rejects(f.send(path, 'late'), { code: 'conversation.archived' });
+  await archived;
+  assert.ok((await f.call('GET', path)).archivedAt);
+  assert.equal(f.queue.length, 0);
+});
