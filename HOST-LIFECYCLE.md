@@ -677,3 +677,16 @@ idempotent retries remain owned by Core. Eleven focused Node checks and two macO
 tests pass, including delete/refresh/reopen, retained durable tombstones, revision
 rejection and unrelated live rows. The native Console compiles. No installed
 release or customer-device acceptance was performed.
+
+## Streaming conversation storage
+
+The v1 conversation file is the checkpoint. While streaming, each assistant
+delta is appended to its adjacent .json.stream file and synced before it is
+visible. The active cursor participates in phone sync. A state transition
+writes and syncs the complete checkpoint before retiring the tail. Recovery
+applies consecutive records for that turn and message only, skips sequences
+already checkpointed, and ignores an incomplete final line. Corrupt complete
+records leave the files intact. Restart interrupts the turn without replaying
+external work. Preserve both files together for backup. Before downgrading
+to an older binary, drain turns and recover outstanding tails with this version.
+See tests/conversation-stream-storage.test.mjs for recovery and sync evidence.

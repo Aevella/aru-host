@@ -1,3 +1,4 @@
+import { appendStreamChunk, readConversationLedger, checkpointConversation } from "./stream-journal.mjs";
 import { SYNC_SCHEMA, messagePage, syncProjection, publicMessage } from "./conversation-sync.mjs";
 import { replicaInstructions, proactiveReplicaSeed, messageContentWithTime, historyRoleLabel, isoTimestamp, dynamicTool, driverConfigurationFingerprint, collaboratorInstructions, driverApprovalKind, driverApprovalTitle, publicApprovalDetail, driverApprovalResponse, publicDriverItem, publicWorkspacePath } from "./driver-projection.mjs";
 import { createCollaboratorConversationAttachmentHost } from "./attachments.mjs";
@@ -7,19 +8,15 @@ import { createTurnExecution, waitForTurnStop } from "./turn-execution.mjs";
 import { mutateConversationLifecycle } from "./collaborator-conversation-lifecycle.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  chmodSync,
   copyFileSync,
   createReadStream,
   createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { once } from "node:events";
@@ -96,9 +93,10 @@ export function createCollaboratorConversationHost({
     if (suffix === "/sync" && req.method === "GET") {
       const path = conversationPath(collaborator.collaboratorId, conversationId);
       if (!existsSync(path)) throw new HttpError(404, "conversation.unknown", "unknown conversation");
-      // Atomic ledger replacement makes file identity a change token without a second registry.
+      // Stream chunks advance the cursor without replacing the checkpoint.
       const stat = statSync(path, { bigint: true });
-      const version = `${stat.ino}-${stat.mtimeNs}-${stat.size}`;
+      const active = activeConversations.get(conversationKey(collaborator.collaboratorId, conversationId));
+      const version = `${stat.ino}-${stat.mtimeNs}-${stat.size}-${active?.nextSequence ?? 0}`;
       if (query.get("version") === version) {
         sendJSON(res, 200, { schema: SYNC_SCHEMA, collaboratorId: collaborator.collaboratorId,
           conversationId, version, unchanged: true });
@@ -494,6 +492,11 @@ export function createCollaboratorConversationHost({
     if (!turn || (turn.driverTurnId && notificationTurnId && turn.driverTurnId !== notificationTurnId)) return;
     if (method === "item/agentMessage/delta") {
       const assistant = message(conversation, turn.assistantMessageId);
+      if (turn.state === "streaming") {
+        appendStreamChunk(conversationPath(conversation.collaboratorId, conversation.conversationId),
+          conversation, assistant, String(params.delta ?? ""), now());
+        return;
+      }
       assistant.content += String(params.delta ?? "");
       assistant.updatedAt = now();
       setTurnState(conversation, "streaming");
@@ -1000,7 +1003,10 @@ export function createCollaboratorConversationHost({
     return readdirSync(directory)
       .filter((name) => name.endsWith(".json") && ID.test(name.slice(0, -5)))
       .map((name) => {
-        try { return JSON.parse(readFileSync(join(directory, name), "utf8")); }
+        try {
+          return activeConversations.get(conversationKey(collaboratorId, name.slice(0, -5)))
+            ?? readConversationLedger(join(directory, name));
+        }
         catch (error) { if (requireReadable) throw error; return null; }
       })
       .filter(Boolean);
@@ -1012,7 +1018,7 @@ export function createCollaboratorConversationHost({
     const path = conversationPath(collaboratorId, conversationId);
     if (!existsSync(path)) throw new HttpError(404, "conversation.unknown", "unknown conversation");
     try {
-      const conversation = JSON.parse(readFileSync(path, "utf8"));
+      const conversation = readConversationLedger(path);
       attachments.reconcileConversation(conversation);
       return conversation;
     }
@@ -1038,10 +1044,7 @@ export function createCollaboratorConversationHost({
     const directory = collaboratorDirectory(conversation.collaboratorId);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = conversationPath(conversation.collaboratorId, conversation.conversationId);
-    const temporary = `${path}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(conversation, null, 2)}\n`, { mode: 0o600 });
-    chmodSync(temporary, 0o600);
-    renameSync(temporary, path);
+    checkpointConversation(path, conversation);
   }
 
   function collaboratorDirectory(collaboratorId) {
