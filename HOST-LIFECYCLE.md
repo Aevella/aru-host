@@ -700,3 +700,13 @@ the original id and encrypted envelope on network errors and HTTP 502–504,
 with a ten-second attempt deadline and at most two retries. A revoked device,
 replaced route or acknowledged result stops further attempts. The provider
 request is never replayed. See tests/relay-notification-recovery.test.mjs.
+
+## Independent recovery of mobile occurrences
+
+Startup and transaction repair use the same execution-keyed reconciliation.
+An unreadable conversation or invalid delivery context preserves the attempt.
+Retry the evidence read after 5, 30 and 120 seconds without delaying earlier
+rules. If it remains unreadable, mark the execution uncertain, keep it indexed
+for evidence recovery at the next start and release only its matching rule.
+Never retry the model or tools. A failed shared scheduler commit still blocks
+dispatch until its frozen transaction can be recovered. See mobile-storage-recovery.test.mjs.

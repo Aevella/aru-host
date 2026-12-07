@@ -31,3 +31,47 @@ test('known unstarted admission executes once after storage repair, then sibling
   assert.equal(saved.replicas[0].rules[0].inFlightDeliveryId, first.deliveryId);
   assert.equal(saved.replicas[0].rules[0].nextFireAt, null);
 });
+
+for (const fault of ['unreadable', 'invalid-context']) {
+  test('isolated recovery preserves an uncertain result and permits sibling work: ' + fault, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'aru-evidence-'));
+    t.after(() => rmSync(root, {recursive:true,force:true}));
+    const folder = join(root, 'mobile-collaborator-replicas');
+    mkdirSync(folder);
+    const replicas = ['blocked','ready','due'].map(sourceCollaboratorId => ({
+      sourceCollaboratorId, epoch:1, revision:1, executorHostCollaboratorId:'executor', conversations:[],
+      rules:[{ruleId:'rule',sourceVersion:'one',enabled:true,
+        nextFireAt:sourceCollaboratorId === 'due' ? 1 : null,
+        inFlightDeliveryId:sourceCollaboratorId === 'due' ? null : 'old'}],
+    }));
+    writeFileSync(join(folder,'ledger.json'),JSON.stringify({replicas,executions:[],deliveries:[]}));
+    let clock=10, repaired=false;
+    const calls=[];
+    const options={dataDir:root,now:()=>clock,collaboratorForId:()=>({}),
+      setTimer:()=>1,clearTimer(){},trigger:(_,r)=>calls.push(r.sourceCollaboratorId),
+      recoverDelivery(source,deliveryId,executionEpoch) {
+        const broken = source==='blocked' && !repaired;
+        if (broken && fault==='unreadable') throw new Error('read failed');
+        return {outcome:'completed',assistantMessage:{content:'preserved'},turn:{
+          source:'mobile-replica-proactive',sourceCollaboratorId:source,executionEpoch,deliveryId,
+          ruleId:'rule',basisMessages:broken ? null : []}};
+      }};
+    let host=createMobileCollaboratorReplicaHost(options);
+    t.after(()=>host.stop());
+    const record=(kind,source)=>JSON.parse(readFileSync(join(folder,'records-v2',kind,source,'1','old.json')));
+    await host.start();
+    assert.equal(record('deliveries','ready').assistantContent,'preserved');
+    await host.runDue();
+    assert.deepEqual(calls,['due']);
+    for (const delay of [5000,30000,120000]) { clock+=delay; await host.runDue(); }
+    assert.equal(record('executions','blocked').state,'uncertain');
+    assert.equal(record('executions','blocked').awaitingEvidence,true);
+    assert.deepEqual(calls,['due']);
+    host.stop(); repaired=true;
+    host=createMobileCollaboratorReplicaHost(options); await host.start();
+    assert.equal(record('deliveries','blocked').assistantContent,'preserved');
+    assert.equal(record('executions','blocked').state,'completed');
+    assert.equal(record('executions','blocked').awaitingEvidence,undefined);
+    assert.deepEqual(calls,['due']);
+  });
+}

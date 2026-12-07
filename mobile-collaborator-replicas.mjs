@@ -314,7 +314,7 @@ function createReplicaRecordStore(root, { fault = () => {}, onRead = () => {} } 
     const index = `${kind}-index/${scope(source, epoch)}/${String(record.createdAt).padStart(16, '0')}_${valid(id)}.json`;
     const ops = [{ path: recordPath, value: record }, { path: index, value: { deliveryId: id } }];
     const pending = pathFor(kind === 'executions' ? 'running' : 'pending', source, epoch, id);
-    ops.push({ path: pending, value: (kind === 'executions' ? record.state === 'running' : !record.acknowledgedAt && !record.rejectedAt) ? { deliveryId: id } : null });
+    ops.push({ path: pending, value: (kind === 'executions' ? (record.state === 'running' || record.awaitingEvidence === true) : !record.acknowledgedAt && !record.rejectedAt) ? { deliveryId: id } : null });
     if (kind === 'deliveries') ops.push({ path: index.replace('deliveries-index/', 'continuation/'), value: record.rejectedAt ? null : { deliveryId: id } });
     return ops;
   }
@@ -579,7 +579,8 @@ function createMobileCollaboratorReplicaHost({
   const executionKey = (source, epoch, id) => `${source}/${epoch}/${id}`;
   // Complete results are reconciled before old in-flight markers are cleared.
   // No model/tool action is retried during recovery.
-  const recoveryEvents = [];
+  const recoveries = new Map();
+  let reconciliationNeeded = true;
   // Migrate outstanding legacy rule markers once into independent attempts.
   for (const replica of ledger.replicas) {
     for (const rule of replica.rules ?? []) {
@@ -589,21 +590,7 @@ function createMobileCollaboratorReplicaHost({
     }
   }
   saveLedger();
-  for (const execution of records.running()) {
-    if (execution.state !== "running") continue;
-    const event = recoverDelivery(execution.sourceCollaboratorId, execution.deliveryId, execution.epoch);
-    if (event) recoveryEvents.push(event);
-    else {
-      execution.state = "uncertain";
-      execution.updatedAt = now();
-      records.put("executions", execution);
-      const replica = replicaForId(execution.sourceCollaboratorId, false);
-      const rule = replica?.epoch === execution.epoch
-        ? replica.rules.find((item) => item.inFlightDeliveryId === execution.deliveryId) : null;
-      if (rule) { rule.inFlightDeliveryId = null; rule.inFlightRuleVersion = null; }
-    }
-  }
-  saveLedger();
+  recoverStorage();
 
   function executionRecord(replica, rule, deliveryId) {
     return { deliveryId, sourceCollaboratorId: replica.sourceCollaboratorId, epoch: replica.epoch,
@@ -866,39 +853,71 @@ function createMobileCollaboratorReplicaHost({
     return { matched: false, value: null };
   }
 
-  let reconciliationNeeded = false;
   function recoverStorage() {
     if (records.recover()) reconciliationNeeded = true;
     if (!reconciliationNeeded) return;
-    // Transactions are replayed, never model/tool calls. A running receipt with
-    // no live attempt must be reconciled against conversation evidence.
     for (const execution of records.running()) {
       const key = executionKey(execution.sourceCollaboratorId, execution.epoch, execution.deliveryId);
-      if (activeExecutions.has(key) || unstartedAdmissions.has(key)) continue;
-      const event = recoverDelivery(execution.sourceCollaboratorId, execution.deliveryId, execution.epoch);
-      if (event) {
-        if (!recoveryEvents.some(item => item.turn.deliveryId === execution.deliveryId
-            && item.turn.sourceCollaboratorId === execution.sourceCollaboratorId
-            && item.turn.executionEpoch === execution.epoch)) recoveryEvents.push(event);
-      } else {
-        execution.state = "uncertain";
-        execution.failure = "Execution admission was interrupted; this occurrence will not be replayed";
-        execution.updatedAt = now();
-        records.put("executions", execution);
-        const replica = replicaForId(execution.sourceCollaboratorId, false);
-        const rule = replica?.epoch === execution.epoch
-          ? replica.rules.find(item => item.inFlightDeliveryId === execution.deliveryId) : null;
-        if (rule) { rule.inFlightDeliveryId = null; rule.inFlightRuleVersion = null; }
-      }
+      if (activeExecutions.has(key) || unstartedAdmissions.has(key) || recoveries.has(key)) continue;
+      recoveries.set(key, { execution, attempts: 0, due: now() });
     }
-    saveLedger();
     reconciliationNeeded = false;
   }
 
   async function drainRecovery() {
-    while (recoveryEvents.length) {
-      await settle(recoveryEvents[0], false);
-      recoveryEvents.shift();
+    for (const [key, pending] of recoveries) {
+      if (pending.due > now()) continue;
+      const {sourceCollaboratorId: source, deliveryId: id, epoch} = pending.execution;
+      const execution = records.get("executions", source, epoch, id);
+      if ((execution?.state !== "running" && !execution?.awaitingEvidence) || executionRevoked(source, epoch)) {
+        recoveries.delete(key);
+        continue;
+      }
+      let event;
+      try {
+        event = recoverDelivery(source, id, epoch);
+        if (event) {
+          const turn = event.turn;
+          if (turn?.source !== "mobile-replica-proactive" || turn.sourceCollaboratorId !== source ||
+              turn.executionEpoch !== epoch || turn.deliveryId !== id || turn.ruleId !== execution.ruleId)
+            throw new Error("Mismatched recovery identity");
+          // Validate evidence before any execution, rule or delivery mutation.
+          if (event.outcome === "completed") validatedContextMessages(turn.basisMessages);
+        }
+      } catch {
+        // An unreadable conversation is not an absent result. Keep the original
+        // attempt intact. After bounded retries, leave recovery to the next boot.
+        const delay = [5000, 30000, 120000][pending.attempts++];
+        if (delay !== undefined) pending.due = now() + delay;
+        else {
+          recoveries.delete(key);
+          const replica = replicaForId(source, false);
+          const rule = replica?.epoch === epoch ? replica.rules.find(r => r.inFlightDeliveryId === id) : null;
+          execution.state = "uncertain";
+          execution.awaitingEvidence = true;
+          execution.failure = "Conversation evidence unreadable; no action was replayed";
+          execution.updatedAt = now();
+          records.put("executions", execution);
+          if (rule) { rule.inFlightDeliveryId = null; rule.inFlightRuleVersion = null; }
+          saveLedger();
+        }
+        log("Mobile conversation evidence unreadable; original attempt retained without replay");
+        continue;
+      }
+      if (event) {
+        await settle(event, false);
+      } else {
+        execution.state = "uncertain";
+        delete execution.awaitingEvidence;
+        execution.failure = "Execution admission was interrupted; this occurrence will not be replayed";
+        execution.updatedAt = now();
+        records.put("executions", execution);
+        const replica = replicaForId(source, false);
+        const rule = replica?.epoch === epoch ? replica.rules.find(r => r.inFlightDeliveryId === id) : null;
+        if (rule) { rule.inFlightDeliveryId = null; rule.inFlightRuleVersion = null; }
+        saveLedger();
+      }
+      recoveries.delete(key);
     }
   }
 
@@ -922,14 +941,16 @@ function createMobileCollaboratorReplicaHost({
     if (!started) return;
     if (timer) clearTimer(timer);
     timer = null;
-    if (records.needsRecovery() || reconciliationNeeded || recoveryEvents.length || unstartedAdmissions.size) {
+    if (records.needsRecovery() || reconciliationNeeded || unstartedAdmissions.size) {
       timer = setTimer(() => { void runDue(); }, 5_000);
       return;
     }
-    const nextFireAt = ledger.replicas.filter((replica) => !executionRevoked(replica.sourceCollaboratorId, replica.epoch)).flatMap((replica) => (replica.rules ?? [])
+    const nextRule = ledger.replicas.filter((replica) => !executionRevoked(replica.sourceCollaboratorId, replica.epoch)).flatMap((replica) => (replica.rules ?? [])
       .filter((rule) => rule.enabled && rule.nextFireAt && !rule.inFlightDeliveryId)
       .map((rule) => rule.nextFireAt)).sort((left, right) => left - right)[0];
-    if (!nextFireAt) return;
+    let nextFireAt = nextRule ?? Infinity;
+    for (const entry of recoveries.values()) nextFireAt = Math.min(nextFireAt, entry.due);
+    if (!Number.isFinite(nextFireAt)) return;
     timer = setTimer(() => { void runDue(); }, Math.min(Math.max(0, nextFireAt - now()), 2_147_000_000));
   }
 
@@ -1053,6 +1074,7 @@ function createMobileCollaboratorReplicaHost({
       if (execution.state !== "running" && !(notify === false && execution.state === "uncertain")) return true;
     } else if (!rule || rule.inFlightDeliveryId !== event.turn.deliveryId) return true;
     if (execution) {
+      delete execution.awaitingEvidence;
       execution.state = event.outcome === "completed" ? "completed" : event.outcome === "failed" ? "failed" : "uncertain";
       execution.content = String(event.assistantMessage?.content ?? "").trim() || null;
       execution.failure = event.failure ?? null;
