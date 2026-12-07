@@ -94,3 +94,18 @@ test("a corrupt complete record cannot be silently incorporated or overwritten",
   assert.deepEqual(readFileSync(f.file), checkpoint);
   assert.deepEqual(readFileSync(path), tail);
 });
+
+test("failed append leaves the last committed text recoverable", async t => {
+  const f = await fixture(t);
+  f.delta("first");
+  const {renameSync, mkdirSync} = await import("node:fs");
+  const path = f.file + ".stream";
+  renameSync(path, path + ".saved");
+  mkdirSync(path);
+  assert.throws(() => f.delta("not committed"));
+  rmSync(path, {recursive:true});
+  renameSync(path + ".saved",path);
+  assert.equal((await f.get("")).messages.at(-1).content,"first");
+  f.reopen();
+  assert.equal((await f.get("")).messages.at(-1).content,"first");
+});
