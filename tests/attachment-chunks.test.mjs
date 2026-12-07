@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import { createCollaboratorConversationAttachmentHost } from "../src/conversations/attachments.mjs";
 class HttpError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
-function fixture(t) {
+function fixture(t, admitUpload = () => {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "attachment-chunks-"));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const options = { dataDir, HttpError, readJSONBody: async req => req.body,
@@ -19,7 +19,7 @@ function fixture(t) {
     req.method = method; req.headers = {};
     const res = {};
     assert.equal(await host.route(req, res, { suffix, collaboratorId: "col", conversationId: "conv",
-      device: { deviceId }, currentConversation: () => ({ messages: [] }) }), true);
+      device: { deviceId }, admitUpload, currentConversation: () => ({ messages: [] }) }), true);
     return res.body;
   }
   const admit = () => call("POST", "/attachments", { clientUploadId: "draft", filename: "data.bin",
@@ -110,3 +110,26 @@ test("a stalled connection does not block retry or rewind completed state", asyn
   assert.equal((await f.call("POST", `${root}/complete`)).state, "ready");
   assert.deepEqual(readFileSync(join(f.dataDir, "collaborator-conversation-attachments", "col", "conv", a.attachmentId, "content.bin")), f.bytes);
 });
+
+for (const mode of ["content", "complete"]) {
+  test(mode + " rechecks the owner before publishing bytes and leaves a retryable upload", async t => {
+    let allowed = true;
+    const f = fixture(t, () => {
+      if (!allowed) throw new HttpError(409, "conversation.archived", "archived");
+    });
+    const a = await f.admit();
+    const root = `/attachments/${a.attachmentId}`;
+    if (mode === "complete") {
+      for (let i = 0; i < 3; i++) {
+        await f.call("PUT", `${root}/chunks/${i}`, f.bytes.subarray(i * 262144, (i + 1) * 262144));
+      }
+    }
+    const publish = () => mode === "complete" ? f.call("POST", root + "/complete")
+      : f.call("PUT", root + "/content", f.bytes);
+    allowed = false;
+    await assert.rejects(publish(), { code: "conversation.archived" });
+    assert.equal((await f.call("GET", root + "/upload")).state, "uploading");
+    allowed = true;
+    assert.equal((await publish()).state, "ready");
+  });
+}

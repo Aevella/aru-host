@@ -183,7 +183,14 @@ function createConversationInventory({ directoryFor, activeFor, project }) {
     }
     return result;
   }
-  return { remember, ledgers, rows };
+  function archivedAt(owner, id, path) {
+    const active = activeFor(owner, id);
+    if (active) return active.archivedAt;
+    const cached = owners.get(owner)?.get(id);
+    if (cached && cached.version === signature(path)) return cached.summary.archivedAt;
+    return read(owner, id, path).archivedAt;
+  }
+  return { remember, ledgers, rows, archivedAt };
 }
 return { createConversationInventory };
 })();
@@ -523,7 +530,7 @@ function createAttachmentChunkTransfer({ HttpError, recordDirectory, loadAttachm
   function discard(record) {
     for (let i = 0; i < count(record); i++) rmSync(path(record, i), { force: true });
   }
-  async function route(req, res, { suffix, collaboratorId, conversationId, device, sendJSON }) {
+  async function route(req, res, { suffix, collaboratorId, conversationId, device, sendJSON, admitUpload }) {
     const match = suffix.match(/^\/attachments\/([A-Za-z0-9_-]+)\/(upload|complete|chunks\/(\d+))$/);
     if (!match) return false;
     let record = loadAttachment(collaboratorId, conversationId, match[1]);
@@ -552,6 +559,7 @@ function createAttachmentChunkTransfer({ HttpError, recordDirectory, loadAttachm
         if (size !== length(record, index)) throw new HttpError(400, "attachment.chunk_size", "incomplete chunk");
         const bytes = Buffer.concat(buffers);
         // Deletion while receiving must never recreate the upload directory.
+        admitUpload();
         record = loadAttachment(collaboratorId, conversationId, record.attachmentId);
         if (record.state === "ready") { sendJSON(res, 200, projection(record)); return true; }
         if (record.state !== "uploading") throw new HttpError(409, "attachment.state_invalid", "attachment is not accepting content");
@@ -577,7 +585,7 @@ function createAttachmentChunkTransfer({ HttpError, recordDirectory, loadAttachm
       if (projection(record).upload.received.length !== count(record)) throw new HttpError(409, "attachment.incomplete", "upload has missing chunks");
       const stream = (async function* () { for (let i = 0; i < count(record); i++) yield readFileSync(path(record, i)); })();
       let result;
-      try { result = await complete(stream, record); }
+      try { result = await complete(stream, record, admitUpload); }
       catch (error) {
         // The final-content owner rejects corrupt bytes. Allow a retry to repair
         // those pieces instead of repeatedly finalizing the same corrupt upload.
@@ -653,19 +661,20 @@ function createCollaboratorConversationAttachmentHost({
   });
   cleanupUnbound();
 
-  async function route(req, res, { suffix, collaboratorId, conversationId, device, currentConversation }) {
+  async function route(req, res, { suffix, collaboratorId, conversationId, device, currentConversation, admitUpload }) {
     if (suffix === "/attachments" && req.method === "POST") {
       const body = await readJSONBody(req, 64 * 1024);
+      admitUpload();
       sendJSON(res, 201, createUpload(collaboratorId, conversationId, body, device));
       return true;
     }
-    if (await chunks.route(req, res, { suffix, collaboratorId, conversationId, device, sendJSON })) return true;
+    if (await chunks.route(req, res, { suffix, collaboratorId, conversationId, device, sendJSON, admitUpload })) return true;
     const match = suffix.match(/^\/attachments\/([^/]+)(\/content)?$/);
     if (!match) return false;
     const attachmentId = validatedId(match[1], "attachment");
     const record = loadAttachment(collaboratorId, conversationId, attachmentId);
     if (match[2] === "/content" && req.method === "PUT") {
-      sendJSON(res, 200, await chunks.exclusive(record, () => receiveContent(req, record)));
+      sendJSON(res, 200, await chunks.exclusive(record, () => receiveContent(req, record, admitUpload)));
       return true;
     }
     if (match[2] === "/content" && req.method === "GET") {
@@ -718,7 +727,7 @@ function createCollaboratorConversationAttachmentHost({
     return chunks.projection(record);
   }
 
-  async function receiveContent(req, record) {
+  async function receiveContent(req, record, admitUpload) {
     if (record.state === "ready" || record.state === "bound") {
       chunks.discard(record);
       return publicAttachment(record);
@@ -757,6 +766,7 @@ function createCollaboratorConversationAttachmentHost({
       }
       validateDeclaredMIME(temporary, record.mimeType, record.kind, HttpError);
       chmodSync(temporary, 0o600);
+      admitUpload();
       loadAttachment(record.collaboratorId, record.conversationId, record.attachmentId);
       renameSync(temporary, destination);
       record.state = "ready";
@@ -1357,10 +1367,26 @@ function createCollaboratorConversationHost({
     }
 
     if (suffix.startsWith("/attachments")) {
-      current(); // Validate the owner before accepting attachment data.
+      const owner = collaborator.collaboratorId;
+      const ledger = conversationPath(owner, conversationId);
+      function checkOwner(writing) {
+        let archived;
+        try { archived = directoryIndex.archivedAt(owner, conversationId, ledger); }
+        catch (error) {
+          if (error.code === "ENOENT") throw new HttpError(404, "conversation.unknown", "unknown conversation");
+          throw new HttpError(500, "conversation.unreadable", "conversation ledger is unreadable");
+        }
+        if (writing && archived) throw new HttpError(409, "conversation.archived", "archived conversation cannot accept attachments");
+      }
+      checkOwner(req.method === "PUT" || req.method === "POST");
+      function admitUpload() {
+        requireDevice();
+        collaboratorForId(owner);
+        checkOwner(true);
+      }
       try {
         if (await attachments.route(req, res, {
-          suffix, collaboratorId: collaborator.collaboratorId, conversationId, device, currentConversation: current,
+          suffix, collaboratorId: collaborator.collaboratorId, conversationId, device, currentConversation: current, admitUpload,
         })) return true;
       } catch (error) {
         if (error instanceof HttpError) throw error;

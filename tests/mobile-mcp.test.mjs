@@ -36,7 +36,7 @@ function setup(t, options = {}) {
   let captured, response;
   const make = () => createMobileCollaboratorReplicaHost({ dataDir: root, readJSONBody: async req => req.body,
     sendJSON: (_res, status, value) => { response = { status, value }; }, HttpError,
-    collaboratorForId: id => ({ collaboratorId: id, displayName: "Host", approvalPolicy: { mode: "always_allow" } }),
+    collaboratorForId: options.lookup ?? (id => ({ collaboratorId: id, displayName: "Host", approvalPolicy: { mode: "always_allow" } })),
     maximumRequestBytes: 1e6, trigger: (_executor, replica, rule) => { captured = { replica, rule }; },
     now: () => 1000, setTimer: () => 1, clearTimer() {}, mcpSecretStore: secretStore, mcpConnect: connect });
   let host = make();
@@ -247,4 +247,20 @@ test("production encrypted credential backend accepts the MCP owner and repaired
   assert.equal((await f.host.callMCP(remote.name, {}, who, { tool: remote })).content[0].text, "saved");
   await f.route("POST", "/aru/v1/mobile-collaborator-replicas/phone/revoke", { epoch: 1 });
   assert.deepEqual(readdirSync(root), ["master.key"]);
+});
+
+test("retired executor cannot receive a grant after credential IO", async t => {
+  let retired = false;
+  const f = setup(t, {
+    lookup(id) {
+      if (retired) throw new HttpError(404, "collaborator.unknown", "retired");
+      return { collaboratorId: id };
+    },
+    secretStore: { async read() { retired = true; return randomBytes(32).toString("base64"); } },
+  });
+  await assert.rejects(f.put(body()), { code: "collaborator.unknown" });
+  assert.equal(f.host.hasExecutionGrant("host"), false);
+  retired = false;
+  await f.put(body([]));
+  assert.equal(f.host.hasExecutionGrant("host"), true);
 });

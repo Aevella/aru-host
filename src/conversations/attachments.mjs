@@ -49,19 +49,20 @@ export function createCollaboratorConversationAttachmentHost({
   });
   cleanupUnbound();
 
-  async function route(req, res, { suffix, collaboratorId, conversationId, device, currentConversation }) {
+  async function route(req, res, { suffix, collaboratorId, conversationId, device, currentConversation, admitUpload }) {
     if (suffix === "/attachments" && req.method === "POST") {
       const body = await readJSONBody(req, 64 * 1024);
+      admitUpload();
       sendJSON(res, 201, createUpload(collaboratorId, conversationId, body, device));
       return true;
     }
-    if (await chunks.route(req, res, { suffix, collaboratorId, conversationId, device, sendJSON })) return true;
+    if (await chunks.route(req, res, { suffix, collaboratorId, conversationId, device, sendJSON, admitUpload })) return true;
     const match = suffix.match(/^\/attachments\/([^/]+)(\/content)?$/);
     if (!match) return false;
     const attachmentId = validatedId(match[1], "attachment");
     const record = loadAttachment(collaboratorId, conversationId, attachmentId);
     if (match[2] === "/content" && req.method === "PUT") {
-      sendJSON(res, 200, await chunks.exclusive(record, () => receiveContent(req, record)));
+      sendJSON(res, 200, await chunks.exclusive(record, () => receiveContent(req, record, admitUpload)));
       return true;
     }
     if (match[2] === "/content" && req.method === "GET") {
@@ -114,7 +115,7 @@ export function createCollaboratorConversationAttachmentHost({
     return chunks.projection(record);
   }
 
-  async function receiveContent(req, record) {
+  async function receiveContent(req, record, admitUpload) {
     if (record.state === "ready" || record.state === "bound") {
       chunks.discard(record);
       return publicAttachment(record);
@@ -153,6 +154,7 @@ export function createCollaboratorConversationAttachmentHost({
       }
       validateDeclaredMIME(temporary, record.mimeType, record.kind, HttpError);
       chmodSync(temporary, 0o600);
+      admitUpload();
       loadAttachment(record.collaboratorId, record.conversationId, record.attachmentId);
       renameSync(temporary, destination);
       record.state = "ready";

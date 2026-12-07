@@ -21,7 +21,7 @@ function fixture(t) {
   const host = () => createCollaboratorConversationHost({dataDir, defer:()=>{},
     collaboratorForId:()=>({collaboratorId:"a",driverId:"codex",displayName:"Test"}),
     driverForCollaborator:()=>({status:()=>"ready"}), toolCatalog:()=>[],
-    readJSONBody:async req=>req.body, sendJSON:(res,status,body)=>Object.assign(res,{body}),HttpError:class extends Error{}});
+    readJSONBody:async req=>req.body, sendJSON:(res,status,body)=>Object.assign(res,{body}),HttpError:class extends Error { constructor(status, code, message) { super(message); this.code = code; this.status = status; } }});
   const reads=[];
   const original=fs.readFileSync;
   fs.readFileSync=(file,...args)=>{
@@ -104,4 +104,32 @@ test("a same-name replacement from another owner never leaks its preview", async
   const url="/aru/v1/hosted-collaborators/a/conversations/one";
   await assert.rejects(h.route({method:"GET",url},{},url,()=>({deviceId:"phone"})));
   assert.equal(JSON.parse(fs.readFileSync(path("one"))).collaboratorId,"another");
+});
+
+test("attachment traffic uses the indexed owner and checks again after a slow upload", async t => {
+  const { seed, host, reads } = fixture(t);
+  seed("chat", 1);
+  const h = host();
+  const root = "/aru/v1/hosted-collaborators/a/conversations/chat";
+  const call = async (method, suffix, body, stream = {}) => {
+    const res = {};
+    const url = root + suffix;
+    await h.route(Object.assign(stream, { method, url, body, headers: {} }), res, url, () => ({deviceId:"phone"}));
+    return res.body;
+  };
+  const bytes = Buffer.alloc(262144, 42);
+  const { createHash } = await import("node:crypto");
+  reads.length = 0;
+  const item = await call("POST", "/attachments", { clientUploadId:"draft", filename:"data.bin",
+    mimeType:"application/octet-stream", kind:"file", byteCount:bytes.length,
+    sha256:createHash("sha256").update(bytes).digest("hex") });
+  const base = "/attachments/" + item.attachmentId;
+  for (let i = 0; i < 10; i++) await call("GET", base + "/upload");
+  assert.equal(reads.length, 0);
+  const stream = (async function* () {
+    await call("DELETE", "", { expectedRevision: 1 });
+    yield bytes;
+  })();
+  await assert.rejects(call("PUT", base + "/chunks/0", null, stream), /archived/);
+  assert.deepEqual((await call("GET", base + "/upload")).upload.received, []);
 });

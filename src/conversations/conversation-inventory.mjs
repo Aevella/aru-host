@@ -84,5 +84,12 @@ export function createConversationInventory({ directoryFor, activeFor, project }
     }
     return result;
   }
-  return { remember, ledgers, rows };
+  function archivedAt(owner, id, path) {
+    const active = activeFor(owner, id);
+    if (active) return active.archivedAt;
+    const cached = owners.get(owner)?.get(id);
+    if (cached && cached.version === signature(path)) return cached.summary.archivedAt;
+    return read(owner, id, path).archivedAt;
+  }
+  return { remember, ledgers, rows, archivedAt };
 }

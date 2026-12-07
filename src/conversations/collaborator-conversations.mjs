@@ -137,10 +137,26 @@ export function createCollaboratorConversationHost({
     }
 
     if (suffix.startsWith("/attachments")) {
-      current(); // Validate the owner before accepting attachment data.
+      const owner = collaborator.collaboratorId;
+      const ledger = conversationPath(owner, conversationId);
+      function checkOwner(writing) {
+        let archived;
+        try { archived = directoryIndex.archivedAt(owner, conversationId, ledger); }
+        catch (error) {
+          if (error.code === "ENOENT") throw new HttpError(404, "conversation.unknown", "unknown conversation");
+          throw new HttpError(500, "conversation.unreadable", "conversation ledger is unreadable");
+        }
+        if (writing && archived) throw new HttpError(409, "conversation.archived", "archived conversation cannot accept attachments");
+      }
+      checkOwner(req.method === "PUT" || req.method === "POST");
+      function admitUpload() {
+        requireDevice();
+        collaboratorForId(owner);
+        checkOwner(true);
+      }
       try {
         if (await attachments.route(req, res, {
-          suffix, collaboratorId: collaborator.collaboratorId, conversationId, device, currentConversation: current,
+          suffix, collaboratorId: collaborator.collaboratorId, conversationId, device, currentConversation: current, admitUpload,
         })) return true;
       } catch (error) {
         if (error instanceof HttpError) throw error;

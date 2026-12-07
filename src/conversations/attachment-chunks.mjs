@@ -23,7 +23,7 @@ export function createAttachmentChunkTransfer({ HttpError, recordDirectory, load
   function discard(record) {
     for (let i = 0; i < count(record); i++) rmSync(path(record, i), { force: true });
   }
-  async function route(req, res, { suffix, collaboratorId, conversationId, device, sendJSON }) {
+  async function route(req, res, { suffix, collaboratorId, conversationId, device, sendJSON, admitUpload }) {
     const match = suffix.match(/^\/attachments\/([A-Za-z0-9_-]+)\/(upload|complete|chunks\/(\d+))$/);
     if (!match) return false;
     let record = loadAttachment(collaboratorId, conversationId, match[1]);
@@ -52,6 +52,7 @@ export function createAttachmentChunkTransfer({ HttpError, recordDirectory, load
         if (size !== length(record, index)) throw new HttpError(400, "attachment.chunk_size", "incomplete chunk");
         const bytes = Buffer.concat(buffers);
         // Deletion while receiving must never recreate the upload directory.
+        admitUpload();
         record = loadAttachment(collaboratorId, conversationId, record.attachmentId);
         if (record.state === "ready") { sendJSON(res, 200, projection(record)); return true; }
         if (record.state !== "uploading") throw new HttpError(409, "attachment.state_invalid", "attachment is not accepting content");
@@ -77,7 +78,7 @@ export function createAttachmentChunkTransfer({ HttpError, recordDirectory, load
       if (projection(record).upload.received.length !== count(record)) throw new HttpError(409, "attachment.incomplete", "upload has missing chunks");
       const stream = (async function* () { for (let i = 0; i < count(record); i++) yield readFileSync(path(record, i)); })();
       let result;
-      try { result = await complete(stream, record); }
+      try { result = await complete(stream, record, admitUpload); }
       catch (error) {
         // The final-content owner rejects corrupt bytes. Allow a retry to repair
         // those pieces instead of repeatedly finalizing the same corrupt upload.

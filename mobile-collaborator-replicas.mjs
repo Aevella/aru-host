@@ -683,8 +683,7 @@ function createMobileCollaboratorReplicaHost({
     requireDevice();
     if (!suffix && req.method === "PUT") {
       const body = await readJSONBody(req, maximumRequestBytes);
-      requireDevice();
-      sendJSON(res, 200, await serialized(sourceCollaboratorId, () => upsert(sourceCollaboratorId, body)));
+      sendJSON(res, 200, await serialized(sourceCollaboratorId, () => upsert(sourceCollaboratorId, body, requireDevice)));
       return true;
     }
     if (suffix === "/revoke" && req.method === "POST") {
@@ -756,7 +755,8 @@ function createMobileCollaboratorReplicaHost({
     return false;
   }
 
-  async function upsert(sourceCollaboratorId, body) {
+  async function upsert(sourceCollaboratorId, body, requireDevice) {
+    requireDevice();
     if (body?.schema !== REPLICA_SCHEMA || body.sourceCollaboratorId !== sourceCollaboratorId) {
       throw new HttpError(400, "mobile_replica.schema_invalid", "mobile collaborator replica identity is invalid");
     }
@@ -768,9 +768,16 @@ function createMobileCollaboratorReplicaHost({
     const readerIds = uniqueIds(body.readerHostCollaboratorIds);
     const executorHostCollaboratorId = validatedId(body.executorHostCollaboratorId, "executor collaborator");
     if (!readerIds.includes(executorHostCollaboratorId)) readerIds.push(executorHostCollaboratorId);
-    for (const collaboratorId of readerIds) collaboratorForId(collaboratorId);
+    function checkOwners() {
+      for (const collaboratorId of readerIds) collaboratorForId(collaboratorId);
+    }
+    checkOwners();
     const sealedMCP = body.mcpConnections === undefined ? undefined
       : await mcp.seal(sourceCollaboratorId, epoch, body.mcpConnections);
+    if (sealedMCP) {
+      requireDevice();
+      checkOwners();
+    }
     // Credential IO yields. Read scheduling truth only after it completes, so a
     // timer settling an occurrence cannot be overwritten by a pre-await snapshot.
     if (executionRevoked(sourceCollaboratorId, epoch)) throw new HttpError(409, "mobile_replica.epoch_revoked", "execution grant was revoked");
