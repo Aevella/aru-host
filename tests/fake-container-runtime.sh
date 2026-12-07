@@ -96,6 +96,9 @@ if [[ "$detached" == "true" ]]; then
   image="${arguments[$last_index]}"
   [[ "$image" != *failstart* ]] || exit 1
   [[ -n "$container_name" ]] || exit 2
+  if [[ -f "$state_dir/delay-plugin-restart" ]]; then
+    sleep 0.5
+  fi
   touch "$state_dir/containers/$container_name"
   echo "fake-$container_name"
   exit 0

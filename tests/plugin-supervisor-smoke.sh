@@ -84,9 +84,34 @@ plugin_supervisor_smoke_after_restart() {
   local base_url="$1"
   local credential="$2"
 
-  curl -fsS "$base_url/aru/v1/plugins/memory.example" \
-    -H "authorization: Bearer $credential" \
-    | node -e 'let b="";process.stdin.on("data",c=>b+=c);process.stdin.on("end",()=>{const p=JSON.parse(b);if(p.desiredState!=="enabled"||p.health!=="running"||p.manifest?.version!=="1.0.0"||p.installReceiptId!=="smoke-install-1")process.exit(1)})'
+  # HTTP is available before background reconciliation finishes. Only the
+  # runtime health may lag; the durable installation must already be correct.
+  local attempt status
+  for ((attempt = 0; attempt < 50; attempt++)); do
+    if curl -fsS --max-time 3 "$base_url/aru/v1/plugins/memory.example" \
+      -H "authorization: Bearer $credential" \
+      | node -e '
+        let b = "";
+        process.stdin.on("data", c => b += c);
+        process.stdin.on("end", () => {
+          const p = JSON.parse(b);
+          if (p.desiredState !== "enabled" || p.manifest?.version !== "1.0.0" ||
+              p.installReceiptId !== "smoke-install-1" || p.lastErrorCode) {
+            console.error("Plugin installation or recovery failed after restart");
+            process.exit(1);
+          }
+          if (p.health === "unhealthy") process.exit(75);
+          if (p.health !== "running") process.exit(1);
+        })'; then
+      return 0
+    else
+      status=$?
+      [[ "$status" == 75 ]] || return "$status"
+    fi
+    sleep 0.1
+  done
+  echo "Plugin did not reach running state after restart" >&2
+  return 1
 }
 
 plugin_supervisor_smoke_uninstall() {

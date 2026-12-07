@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 # Report only the failing line; shell tracing would expose synthetic credentials.
-trap 'printf "HTTP smoke failed at line %s\n" "$LINENO" >&2' ERR
+trap 'printf "HTTP smoke failed in %s at line %s\n" "${FUNCNAME[0]:-main}" "$LINENO" >&2' ERR
 
 SELFHOST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SELFHOST_DIR/tests/plugin-supervisor-smoke.sh"
@@ -29,7 +29,7 @@ ARU_TRANSPORT_KIND=lan
 ARU_DISPLAY_NAME=HTTP\ Smoke
 ARU_NODE_KIND=${ARU_TEST_NODE_KIND:-home-mac}
 ARU_CONTAINER_RUNTIME=$SELFHOST_DIR/tests/fake-container-runtime.sh
-ARU_FAKE_RUNTIME_STATE_DIR=$data_dir/fake-runtime
+export ARU_FAKE_RUNTIME_STATE_DIR=$data_dir/fake-runtime
 EOF
 
 ARU_SMOKE_SECRET="must-not-reach-plugin" ARU_SELFHOST_CONFIG_FILE="$config_file" \
@@ -1309,6 +1309,10 @@ state.jobs.push({
 fs.writeFileSync(path, JSON.stringify(state, null, 2));
 NODE
 
+# Simulate a cold engine: no healthy container from the previous process
+# should make the restart assertion pass before reconciliation has run.
+rm -f "$data_dir/fake-runtime/containers"/aru-plugin-*
+touch "$data_dir/fake-runtime/delay-plugin-restart"
 ARU_SELFHOST_CONFIG_FILE="$config_file" "$SELFHOST_DIR/run-node.sh" >>"$log_file" 2>&1 &
 pid=$!
 for _ in {1..40}; do
@@ -1318,6 +1322,7 @@ for _ in {1..40}; do
   sleep 0.1
 done
 plugin_supervisor_smoke_after_restart "http://127.0.0.1:$port" "$credential"
+rm -f "$data_dir/fake-runtime/delay-plugin-restart"
 curl -fsS "http://127.0.0.1:$port/aru/v1/backups/settings" \
   -H "authorization: Bearer $credential" \
   | node -e '
