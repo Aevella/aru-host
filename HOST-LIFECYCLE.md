@@ -720,3 +720,15 @@ revision is stored compactly. The backup may use an independent filesystem
 clone only when its contents match the last admitted revision. Otherwise the
 store writes the verified previous bytes. Failed backup publication prevents
 primary replacement. See state-save.test.mjs and state-startup-smoke.mjs.
+
+## Conversation inventory
+
+The conversation owner projects metadata during its existing startup recovery,
+one ledger at a time. Successful checkpoints replace the corresponding row.
+Active conversations project live text and cursors. Directory membership and
+file identity invalidate removed or externally changed rows. A damaged ledger
+cannot serve its previous preview. The index is process-local and never stores
+the full message collection or a replica's history basis. The latest-conversation
+scheduler opens only the selected body. Evidence recovery still reads the
+authoritative ledgers and treats read failures separately from absence.
+See tests/conversation-inventory.test.mjs and tests/conversation-stream-storage.test.mjs.

@@ -32,8 +32,9 @@ export function appendStreamChunk(path, value, assistant, delta, at) {
   applyChunk(value, assistant, event);
 }
 
-export function readConversationLedger(path) {
+export function readConversationLedger(path, owner, id) {
   const value = JSON.parse(readFileSync(path, "utf8"));
+  if (value.collaboratorId !== owner || value.conversationId !== id) throw new Error("Conversation identity mismatch");
   const tail = path + ".stream";
   if (!existsSync(tail)) return value;
   const lines = readFileSync(tail, "utf8").split("\n");

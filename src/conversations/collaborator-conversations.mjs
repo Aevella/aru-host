@@ -1,3 +1,4 @@
+import { createConversationInventory } from "./conversation-inventory.mjs";
 import { appendStreamChunk, readConversationLedger, checkpointConversation } from "./stream-journal.mjs";
 import { SYNC_SCHEMA, messagePage, syncProjection, publicMessage } from "./conversation-sync.mjs";
 import { replicaInstructions, proactiveReplicaSeed, messageContentWithTime, historyRoleLabel, isoTimestamp, dynamicTool, driverConfigurationFingerprint, collaboratorInstructions, driverApprovalKind, driverApprovalTitle, publicApprovalDetail, driverApprovalResponse, publicDriverItem, publicWorkspacePath } from "./driver-projection.mjs";
@@ -59,6 +60,11 @@ export function createCollaboratorConversationHost({
   mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
   const attachments = attachmentHost ?? createCollaboratorConversationAttachmentHost({
     dataDir, readJSONBody, sendJSON, HttpError, now,
+  });
+  const directoryIndex = createConversationInventory({
+    directoryFor: collaboratorDirectory,
+    activeFor: (owner, id) => activeConversations.get(conversationKey(owner, id)),
+    project: value => publicConversation(value, false),
   });
   recoverInterruptedConversations();
 
@@ -197,8 +203,8 @@ export function createCollaboratorConversationHost({
     return {
       schema: INVENTORY_SCHEMA,
       collaboratorId,
-      conversations: loadConversations(collaboratorId)
-        .map((conversation) => publicConversation(conversation, false))
+      conversations: directoryIndex.rows(collaboratorId, { wire: true })
+        .map(({ summary }) => structuredClone(summary))
         .sort((left, right) => right.updatedAt - left.updatedAt || left.conversationId.localeCompare(right.conversationId)),
     };
   }
@@ -743,13 +749,13 @@ export function createCollaboratorConversationHost({
   // A computer face's own conversations plus the phone-replica conversations it
   // executes, which live under the replica's id rather than the face's.
   function executedConversations(collaboratorId) {
-    const own = loadConversations(collaboratorId).map((stored) => ({ ownerId: collaboratorId, stored }));
+    const own = directoryIndex.rows(collaboratorId).map(({ summary }) => ({ ownerId: collaboratorId, stored: summary }));
     if (!existsSync(root)) return own;
     const replicas = readdirSync(root)
       .filter((name) => name.startsWith("mobilereplica_") && ID.test(name))
-      .flatMap((ownerId) => loadConversations(ownerId)
-        .filter((stored) => stored.executorCollaboratorId === collaboratorId)
-        .map((stored) => ({ ownerId, stored })));
+      .flatMap((ownerId) => directoryIndex.rows(ownerId)
+        .filter(({ executor }) => executor === collaboratorId)
+        .map(({ summary }) => ({ ownerId, stored: summary })));
     return [...own, ...replicas];
   }
 
@@ -822,7 +828,7 @@ export function createCollaboratorConversationHost({
     if (!existsSync(root)) return;
     for (const collaboratorId of readdirSync(root)) {
       if (!ID.test(collaboratorId)) continue;
-      for (const conversation of loadConversations(collaboratorId)) {
+      for (const conversation of directoryIndex.ledgers(collaboratorId)) {
         try {
           // Recovery is per ledger. Preserve an unreadable shape on disk rather
           // than inventing missing history or preventing unrelated Host startup.
@@ -998,18 +1004,7 @@ export function createCollaboratorConversationHost({
   }
 
   function loadConversations(collaboratorId, requireReadable = false) {
-    const directory = collaboratorDirectory(collaboratorId);
-    if (!existsSync(directory)) return [];
-    return readdirSync(directory)
-      .filter((name) => name.endsWith(".json") && ID.test(name.slice(0, -5)))
-      .map((name) => {
-        try {
-          return activeConversations.get(conversationKey(collaboratorId, name.slice(0, -5)))
-            ?? readConversationLedger(join(directory, name));
-        }
-        catch (error) { if (requireReadable) throw error; return null; }
-      })
-      .filter(Boolean);
+    return Array.from(directoryIndex.ledgers(collaboratorId, requireReadable));
   }
 
   function loadConversation(collaboratorId, conversationId) {
@@ -1018,7 +1013,7 @@ export function createCollaboratorConversationHost({
     const path = conversationPath(collaboratorId, conversationId);
     if (!existsSync(path)) throw new HttpError(404, "conversation.unknown", "unknown conversation");
     try {
-      const conversation = readConversationLedger(path);
+      const conversation = readConversationLedger(path, collaboratorId, conversationId);
       attachments.reconcileConversation(conversation);
       return conversation;
     }
@@ -1026,9 +1021,11 @@ export function createCollaboratorConversationHost({
   }
 
   function latestLiveConversation(collaboratorId) {
-    return loadConversations(collaboratorId)
-      .filter((conversation) => !conversation.archivedAt)
-      .sort((left, right) => right.updatedAt - left.updatedAt)[0] ?? null;
+    let latest;
+    for (const { summary } of directoryIndex.rows(collaboratorId)) {
+      if (!summary.archivedAt && (!latest || summary.updatedAt > latest.updatedAt)) latest = summary;
+    }
+    return latest ? loadConversation(collaboratorId, latest.conversationId) : null;
   }
 
   function hasConversation(collaboratorId, conversationId) {
@@ -1045,6 +1042,7 @@ export function createCollaboratorConversationHost({
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = conversationPath(conversation.collaboratorId, conversation.conversationId);
     checkpointConversation(path, conversation);
+    directoryIndex.remember(path, conversation);
   }
 
   function collaboratorDirectory(collaboratorId) {
