@@ -62,8 +62,8 @@ export function createDirectAPIDriver({ profileForId, readSecret, fetchImpl = fe
     if (profileForId(profileId)?.revision !== profile.revision) throw new Error("模型 API 配置已改变，请重新测试");
     try {
       const request = profile.protocol === "anthropic-messages"
-        ? anthropicRequest(profile, secret, "", anthropicHistory([], "只回复 OK", []), [], 1)
-        : openAIRequest(profile, secret, "", openAIHistory([], "只回复 OK", []), [], 1);
+        ? anthropicRequest(profile, secret, "", anthropicHistory([], "只回复 OK", []), [])
+        : openAIRequest(profile, secret, "", openAIHistory([], "只回复 OK", []), []);
       const response = await fetchImpl(request.url, request.init);
       await responseBody(response);
       return { ok: true };
@@ -92,8 +92,8 @@ export function createDirectAPIDriver({ profileForId, readSecret, fetchImpl = fe
     let unreadableRounds = 0;
     while (!signal.aborted) {
       const request = profile.protocol === "anthropic-messages"
-        ? anthropicRequest(profile, secret, instructions, protocolMessages, tools, undefined, signal, true)
-        : openAIRequest(profile, secret, instructions, protocolMessages, tools, undefined, signal, true);
+        ? anthropicRequest(profile, secret, instructions, protocolMessages, tools, signal, true)
+        : openAIRequest(profile, secret, instructions, protocolMessages, tools, signal, true);
       const response = await fetchImpl(request.url, request.init);
       const result = await modelResponse(response, profile.protocol, async (delta) => {
         await handler.onNotification("item/agentMessage/delta", {
@@ -180,7 +180,7 @@ export function createDirectAPIDriver({ profileForId, readSecret, fetchImpl = fe
   return { forProfile, testProfile };
 }
 
-function openAIRequest(profile, secret, instructions, messages, tools, maxTokens, signal, stream = false) {
+function openAIRequest(profile, secret, instructions, messages, tools, signal, stream = false) {
   const body = {
     model: profile.model,
     messages: [
@@ -189,7 +189,6 @@ function openAIRequest(profile, secret, instructions, messages, tools, maxTokens
     ],
   };
   if (tools.length > 0) body.tools = tools.map(openAITool);
-  if (maxTokens !== undefined) body.max_tokens = maxTokens;
   if (stream) body.stream = true;
   return {
     url: endpoint(profile),
@@ -209,13 +208,12 @@ function anthropicRequest(
   instructions,
   messages,
   tools,
-  maxTokens,
   signal,
   stream = false,
 ) {
   const body = {
     model: profile.model,
-    max_tokens: maxTokens ?? profile.maxOutputTokens,
+    max_tokens: profile.maxOutputTokens,
     messages: Array.isArray(messages) ? messages : [{ role: "user", content: String(messages) }],
   };
   if (!Number.isSafeInteger(body.max_tokens) || body.max_tokens < 1) {

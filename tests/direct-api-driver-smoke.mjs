@@ -615,14 +615,18 @@ console.log("ARU_DIRECT_API_NO_AUTH_SMOKE_OK");
 for (const protocol of ["openai-compatible", "anthropic-messages"]) {
   let testedBody;
   const probe = createDirectAPIDriver({
-    profileForId: () => ({ ...profile, protocol }), readSecret: () => "test-key",
+    profileForId: () => ({ ...profile, protocol, maxOutputTokens: 32_768 }), readSecret: () => "test-key",
     fetchImpl: async (_url, init) => {
       testedBody = JSON.parse(init.body);
+      if (testedBody.max_tokens !== undefined && testedBody.max_tokens < 1024) {
+        return new Response(JSON.stringify({ error: { message: "max_tokens must be at least 1024" } }), { status: 400 });
+      }
       assert.ok(testedBody.messages.some((message) => message.role === "user"));
       return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }] }));
     },
   });
   assert.deepEqual(await probe.testProfile(profile.profileId), { ok: true });
+  assert.equal(testedBody.max_tokens, protocol === "anthropic-messages" ? 32_768 : undefined);
 }
 for (const errorPayload of [
   [{ error: { code: 400, message: "Gemini rejected test-key input", status: "INVALID_ARGUMENT" } }],
