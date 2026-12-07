@@ -4,12 +4,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCollaboratorConversationHost } from '../collaborator-conversations.mjs';
-function fixture(t, { start, interrupt, executeTool, onTurnSettled } = {}) {
+function fixture(t, { start, interrupt, executeTool, onTurnSettled, lookup } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aru-turn-cancel-')); t.after(() => rmSync(root, { recursive: true, force: true }));
   const queue = [], handlers = []; let sequence = 0;
   const host = createCollaboratorConversationHost({ dataDir: root, onTurnSettled, cancellationWaitMs: 15,
     driverForCollaborator: () => ({ status: () => 'ready', startTurn: async options => { handlers.push(options.handler); return start ? start() : { threadId: 'thread', turnId: `turn${++sequence}` }; }, interrupt: interrupt ?? (async () => {}) }),
-    collaboratorForId: id => ({ collaboratorId: id, displayName: id, driverId: 'codex', approvalMode: 'always_allow' }),
+    collaboratorForId: lookup ?? (id => ({ collaboratorId: id, displayName: id, driverId: 'codex', approvalMode: "always_allow" })),
     readJSONBody: async req => req.body, sendJSON: (res, status, body) => Object.assign(res, { status, body }),
     HttpError: class extends Error { constructor(status, code, message) { super(message); Object.assign(this, { status, code }); } },
     toolCatalog: () => [{ name: 'work', annotations: { readOnlyHint: false }, inputSchema: {} }],
@@ -114,4 +114,41 @@ test('a throwing settlement listener cannot strand a completed turn', async t =>
   await f.send(path, 'second');
   await f.queue.shift()();
   assert.equal(f.handlers.length, 2);
+});
+
+for (const action of ['create', 'send', 'rename']) {
+  test('retired collaborator rejects delayed ' + action, async t => {
+    let retired = false;
+    const f = fixture(t, { lookup(id) {
+      if (retired) throw Object.assign(new Error('retired'), { code: 'collaborator.unknown' });
+      return { collaboratorId: id, displayName: id, driverId: 'codex' };
+    } });
+    const path = await f.conversation();
+    const { revision } = await f.call('GET', path);
+    const request = action === 'create' ? f.conversation() : action === 'send' ? f.send(path, 'late')
+      : f.call('PUT', path, { expectedRevision: revision, title: 'Late' });
+    retired = true;
+    await assert.rejects(request, { code: 'collaborator.unknown' });
+    assert.equal(f.queue.length, 0);
+  });
+}
+
+test('bulk stop leaves a replacement turn alone while waiting on another driver', async t => {
+  let release, entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = fixture(t, { interrupt: async (_, id) => { entered(id); await gate; } });
+  const paths = [await f.conversation(), await f.conversation()];
+  for (const path of paths) {
+    await f.send(path, 'first');
+    await f.queue.shift()();
+  }
+  const stopping = f.host.stopActiveTurns('a', { deviceId: 'test' });
+  const other = (await waiting) === 'turn1' ? 1 : 0;
+  await f.handlers[other].onNotification('turn/completed', { turn: { status: 'completed' } });
+  await f.send(paths[other], 'replacement');
+  release();
+  await stopping;
+  assert.equal((await f.call('GET', paths[other])).activeTurn.state, 'queued');
+  assert.equal(f.host.hasActiveTurns('a'), true);
 });

@@ -423,9 +423,9 @@ export function createCollaboratorHost({
       return true;
     }
     if (path === "/aru/v1/hosted-collaborators" && req.method === "POST") {
-      const device = requireDevice();
+      requireDevice();
       const body = await readJSONBody(req, 64 * 1024);
-      sendJSON(res, 201, createHostedCollaborator(body, device));
+      sendJSON(res, 201, createHostedCollaborator(body, requireDevice()));
       return true;
     }
     if (await mobileReplicas.route(req, res, path, requireDevice)) {
@@ -448,75 +448,59 @@ export function createCollaboratorHost({
     }
     const match = path.match(/^\/aru\/v1\/hosted-collaborators\/([^/]+)$/);
     if (!match) return false;
-    const collaboratorId = match[1];
-    if (!/^hostcol_[A-Fa-f0-9-]+$/.test(collaboratorId)) {
-      throw new HttpError(400, "collaborator.id_invalid", "invalid hosted collaborator id");
-    }
-    // Retrying a lost deletion receipt must be harmless. Other routes continue
-    // rejecting tombstoned identities before admitting any new work.
-    const collaborator = req.method === "DELETE"
-      ? state.hostedCollaborators.find(item => item.collaboratorId === collaboratorId)
-      : collaboratorForId(collaboratorId);
-    if (!collaborator) throw new HttpError(404, "collaborator.unknown", "unknown hosted collaborator");
+    const id = match[1].trim();
     if (req.method === "GET") {
       requireDevice();
-      sendJSON(res, 200, publicCollaborator(collaborator));
+      sendJSON(res, 200, publicCollaborator(collaboratorForId(id)));
       return true;
     }
-    if (req.method === "DELETE") {
+    if (req.method !== "DELETE" && req.method !== "PUT") return false;
+    requireDevice();
+    const deleting = req.method === "DELETE";
+    const body = await readJSONBody(req, deleting ? 64 * 1024 : maximumReplicaBytes);
+    const result = deleting
+      ? await deleteHostedCollaborator(id, body, requireDevice)
+      : updateHostedCollaborator(id, body, requireDevice());
+    sendJSON(res, 200, result);
+    return true;
+  }
+
+  async function deleteHostedCollaborator(id, body, requireDevice) {
+    // Stopping a driver yields. Re-enter the same admission checks once, never
+    // stop a replacement turn that the original request did not target.
+    let stopped = false;
+    for (;;) {
       const device = requireDevice();
-      const body = await readJSONBody(req, 64 * 1024);
-      if (collaborator.archivedAt) {
-        sendJSON(res, 200, publicCollaborator(collaborator));
-        return true;
-      }
-      if (body.expectedRevision !== collaborator.revision) {
-        throw new HttpError(409, "collaborator.revision_conflict", "hosted collaborator changed since it was read");
-      }
-      if (mobileReplicas.hasExecutionGrant(collaboratorId)) {
+      const collaborator = lookupCollaborator(id, true);
+      if (collaborator.archivedAt) return publicCollaborator(collaborator);
+      checkCollaboratorRevision(collaborator, body.expectedRevision);
+      if (mobileReplicas.hasExecutionGrant(id)) {
         throw new HttpError(409, "collaborator.delegated", "Return mobile proactive execution to the phone before deleting this computer collaborator.");
       }
-      // Includes proactive turns this face runs for a phone.
-      const hasActiveTurn = () => conversations.hasActiveTurns(collaboratorId);
-      if (hasActiveTurn()) {
-        if (body.stopActiveTurns !== true) {
-          throw new HttpError(409, "collaborator.busy", "Stop the current task before deleting this computer collaborator.");
-        }
-        await conversations.stopActiveTurns(collaboratorId, device);
-        // Stopping awaited drivers; the collaborator may have changed meanwhile.
-        if (collaborator.archivedAt) {
-          sendJSON(res, 200, publicCollaborator(collaborator));
-          return true;
-        }
-        if (body.expectedRevision !== collaborator.revision) {
-          throw new HttpError(409, "collaborator.revision_conflict", "hosted collaborator changed since it was read");
-        }
-        if (hasActiveTurn()) {
-          throw new HttpError(409, "collaborator.busy", "A new task started while stopping; try again.");
-        }
+      if (!conversations.hasActiveTurns(id)) {
+        return commitCollaboratorChange(collaborator, { archivedAt: now() }, device);
       }
-      if (mobileReplicas.hasExecutionGrant(collaboratorId)) {
-        throw new HttpError(409, "collaborator.delegated", "Return mobile proactive execution to the phone before deleting this computer collaborator.");
+      if (stopped || body.stopActiveTurns !== true) {
+        throw new HttpError(409, "collaborator.busy", stopped
+          ? "A new task started while stopping; try again."
+          : "Stop the current task before deleting this computer collaborator.");
       }
-      const previous = { ...collaborator };
-      collaborator.archivedAt = now();
-      collaborator.revision += 1;
-      collaborator.updatedAt = now();
-      collaborator.updatedByDeviceId = device.deviceId;
-      try { saveState(); } catch (error) { Object.assign(collaborator, previous); throw error; }
-      sendJSON(res, 200, publicCollaborator(collaborator));
-      return true;
+      stopped = true;
+      await conversations.stopActiveTurns(id, device);
     }
-    if (req.method === "PUT") {
-      const device = requireDevice();
-      const body = await readJSONBody(req, maximumReplicaBytes);
-      sendJSON(res, 200, updateHostedCollaborator(collaborator, body, device));
-      return true;
+  }
+
+  function checkCollaboratorRevision(collaborator, expectedRevision) {
+    if (expectedRevision !== collaborator.revision) {
+      throw new HttpError(409, "collaborator.revision_conflict", "hosted collaborator changed since it was read");
     }
-    return false;
   }
 
   function collaboratorForId(value) {
+    return lookupCollaborator(value, false);
+  }
+
+  function lookupCollaborator(value, includeArchived) {
     const collaboratorId = String(value ?? "").trim();
     if (!/^hostcol_[A-Fa-f0-9-]+$/.test(collaboratorId)) {
       throw new HttpError(400, "collaborator.id_invalid", "invalid hosted collaborator id");
@@ -524,7 +508,7 @@ export function createCollaboratorHost({
     const collaborator = state.hostedCollaborators.find(
       (candidate) => candidate.collaboratorId === collaboratorId,
     );
-    if (!collaborator || collaborator.archivedAt) {
+    if (!collaborator || (!includeArchived && collaborator.archivedAt)) {
       throw new HttpError(404, "collaborator.unknown", "unknown hosted collaborator");
     }
     return collaborator;
@@ -567,13 +551,12 @@ export function createCollaboratorHost({
     return publicCollaborator(collaborator);
   }
 
-  function updateHostedCollaborator(collaborator, body, device) {
+  function updateHostedCollaborator(id, body, device) {
+    const collaborator = collaboratorForId(id);
     if (!Number.isSafeInteger(body.expectedRevision)) {
       throw new HttpError(400, "collaborator.expected_revision_required", "expectedRevision required");
     }
-    if (body.expectedRevision !== collaborator.revision) {
-      throw new HttpError(409, "collaborator.revision_conflict", "hosted collaborator changed since it was read");
-    }
+    checkCollaboratorRevision(collaborator, body.expectedRevision);
     if (body.displayName === undefined && body.driverId === undefined
         && body.approvalMode === undefined && body.providerProfileId === undefined && body.toolAccess === undefined && body.avatarDataURL === undefined) {
       throw new HttpError(400, "collaborator.no_changes", "displayName, driverId, providerProfileId, or toolAccess required");
@@ -588,9 +571,7 @@ export function createCollaboratorHost({
       next.avatarDataURL = value;
     }
     if (body.driverId !== undefined || body.providerProfileId !== undefined) {
-      const active = conversations.inventory(collaborator.collaboratorId).conversations.some(
-        (item) => ["queued", "starting", "streaming", "waitingApproval", "toolRunning"].includes(item.activeTurn?.state));
-      if (active) throw new HttpError(409, "collaborator.busy", "Stop the current task before changing its execution configuration.");
+      if (conversations.hasActiveTurns(collaborator.collaboratorId)) throw new HttpError(409, "collaborator.busy", "Stop the current task before changing its execution configuration.");
       const driverId = body.driverId === undefined ? collaborator.driverId : validatedDriverId(body.driverId);
       next.driverId = driverId;
       next.providerProfileId = validatedProviderProfileId(driverId,
@@ -603,7 +584,11 @@ export function createCollaboratorHost({
       next.approvalMode = body.approvalMode;
     }
     if (body.toolAccess !== undefined) next.toolAccess = validatedToolAccess(body.toolAccess);
-    next.revision += 1;
+    return commitCollaboratorChange(collaborator, next, device);
+  }
+
+  function commitCollaboratorChange(collaborator, next, device) {
+    next.revision = collaborator.revision + 1;
     next.updatedAt = now();
     next.updatedByDeviceId = device.deviceId;
     const previous = { ...collaborator };

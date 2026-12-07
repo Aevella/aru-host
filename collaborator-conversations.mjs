@@ -1293,14 +1293,15 @@ function createCollaboratorConversationHost({
       /^\/aru\/v1\/hosted-collaborators\/([^/]+)\/conversations$/,
     );
     if (rootMatch) {
-      const collaborator = collaboratorForId(rootMatch[1]);
-      const device = requireDevice();
+      requireDevice();
       if (req.method === "GET") {
-        sendJSON(res, 200, inventory(collaborator.collaboratorId));
+        sendJSON(res, 200, inventory(collaboratorForId(rootMatch[1]).collaboratorId));
         return true;
       }
       if (req.method === "POST") {
         const body = await readJSONBody(req, 64 * 1024);
+        const device = requireDevice();
+        const collaborator = collaboratorForId(rootMatch[1]);
         sendJSON(res, 201, wireConversation(clientInput(() => createConversation(collaborator, body, device)), req));
         return true;
       }
@@ -1311,10 +1312,20 @@ function createCollaboratorConversationHost({
       /^\/aru\/v1\/hosted-collaborators\/([^/]+)\/conversations\/([^/]+)(.*)$/,
     );
     if (!match) return false;
-    const collaborator = collaboratorForId(match[1]);
     const conversationId = clientInput(() => validatedId(match[2], "conversation"));
     const suffix = match[3] || "";
+    const approvalMatch = suffix.match(/^\/approvals\/([^/]+)$/);
+    const lifecycle = !suffix && ["PUT", "DELETE"].includes(req.method);
+    const sending = suffix === "/messages" && req.method === "POST";
+    const deciding = approvalMatch && req.method === "POST";
+    let body;
+    if (lifecycle || sending || deciding) {
+      requireDevice();
+      body = await readJSONBody(req, sending ? 256 * 1024 : 64 * 1024);
+    }
+    // Resolve both identities after the last body read, before admitting work.
     const device = requireDevice();
+    const collaborator = collaboratorForId(match[1]);
     const query = new URL(req.url, "http://host").searchParams;
     if (suffix === "/sync" && req.method === "GET") {
       const path = conversationPath(collaborator.collaboratorId, conversationId);
@@ -1357,8 +1368,7 @@ function createCollaboratorConversationHost({
       }
     }
 
-    if (!suffix && ["PUT", "DELETE"].includes(req.method)) {
-      const body = await readJSONBody(req, 64 * 1024);
+    if (lifecycle) {
       const conversation = current();
       mutateConversationLifecycle({ conversation, body, deleting: req.method === "DELETE",
         deviceId: device.deviceId, now, save: saveConversation, HttpError });
@@ -1381,14 +1391,11 @@ function createCollaboratorConversationHost({
       });
       return true;
     }
-    if (suffix === "/messages" && req.method === "POST") {
-      const body = await readJSONBody(req, 256 * 1024);
+    if (sending) {
       sendJSON(res, 202, wireConversation(clientInput(() => enqueueMessage(current(), collaborator, body, device)), req));
       return true;
     }
-    const approvalMatch = suffix.match(/^\/approvals\/([^/]+)$/);
-    if (approvalMatch && req.method === "POST") {
-      const body = await readJSONBody(req, 64 * 1024);
+    if (deciding) {
       sendJSON(res, 200, wireConversation(clientInput(() => resolveApproval(
         current(),
         validatedId(approvalMatch[1], "approval"),
@@ -1998,7 +2005,7 @@ function createCollaboratorConversationHost({
       if (!ACTIVE_STATES.has(stored.activeTurn?.state)) continue;
       const conversation = loadConversation(ownerId, stored.conversationId);
       const turn = conversation.activeTurn;
-      if (!ACTIVE_STATES.has(turn?.state)) continue;
+      if (turn?.turnId !== stored.activeTurn.turnId || !ACTIVE_STATES.has(turn?.state)) continue;
       await cancelTurn(conversation, turn.turnId, device);
       if (ACTIVE_STATES.has(turn.state)) {
         throw new HttpError(409, "collaborator.stop_unconfirmed", "停止尚未确认，协作者及其对话保持原状，请重试停止。");

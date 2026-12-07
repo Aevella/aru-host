@@ -15,7 +15,7 @@ function fixture(t) {
     saveState() { if (failSave) throw new Error('disk failure'); },
     readJSONBody: async req => req.body, sendJSON: (res, status, body) => Object.assign(res, { status, body }), HttpError,
     conversationHostFactory: () => ({ route: async () => false,
-      inventory: () => ({ conversations: active ? [{ activeTurn: { state: 'streaming' } }] : [] }),
+      inventory: () => ({ conversations: [] }),
       stopActiveTurns: async (id, device) => { stopped.push({ id, device: device.deviceId }); active = restartDuringStop; },
       hasActiveTurns: () => active,
       status: () => ({ conversationCount: 0, activeTurnCount: 0, pendingApprovalCount: 0 }) }),
@@ -119,4 +119,31 @@ test('deletion can stop running tasks when the person confirms it, and never del
   const deleted = await f.request('DELETE', path, { expectedRevision: 1, stopActiveTurns: true });
   assert.ok(deleted.archivedAt);
   assert.deepEqual(f.stopped.map(item => item.id), [item.collaboratorId, item.collaboratorId]);
+});
+
+for (const [method, suffix] of [['PUT', ''], ['PUT', '/cognition'], ['POST', '/initiative/rules']]) {
+test('deletion wins while reading a request body for ' + (suffix || 'profile'), async t => {
+  const f = fixture(t);
+  const base = '/aru/v1/hosted-collaborators';
+  const item = await f.request('POST', base, { displayName: 'Astra', driverId: 'codex' });
+  const path = base + '/' + item.collaboratorId;
+  let resume, entered;
+  const reading = new Promise(resolve => { entered = resolve; });
+  const body = new Promise(resolve => { resume = resolve; });
+  const edit = f.request(method, path + suffix, { then(resolve) { entered(); body.then(resolve); } });
+  await reading;
+  const deleted = await f.request('DELETE', path, { expectedRevision: item.revision });
+  resume({ expectedRevision: deleted.revision, displayName: 'Late' });
+  await assert.rejects(edit, { code: 'collaborator.unknown' });
+  assert.equal(f.state.hostedCollaborators[0].displayName, 'Astra');
+});
+}
+
+test('driver changes respect work running for a phone outside the visible inventory', async t => {
+  const f = fixture(t);
+  const base = '/aru/v1/hosted-collaborators';
+  const item = await f.request('POST', base, { displayName: 'Astra', driverId: 'codex' });
+  f.active(true);
+  await assert.rejects(f.request('PUT', base + '/' + item.collaboratorId,
+    { expectedRevision: item.revision, driverId: 'codex' }), { code: 'collaborator.busy' });
 });

@@ -33,9 +33,11 @@ export function createCollaboratorCognitionHost({
   async function route(req, res, path, requireDevice, collaboratorForId) {
     const readingMatch = path.match(/^\/aru\/v1\/hosted-collaborators\/([^/]+)\/cognition\/phone-reading$/);
     if (readingMatch && req.method === "PUT") {
+      requireDevice();
+      const body = await readJSONBody(req, 64 * 1024 * 1024);
       const device = requireDevice();
       const collaborator = collaboratorForId(readingMatch[1]);
-      sendJSON(res, 200, residenceReading.accept(collaborator.collaboratorId, await readJSONBody(req, 64 * 1024 * 1024), device));
+      sendJSON(res, 200, residenceReading.accept(collaborator.collaboratorId, body, device));
       return true;
     }
     const syncMatch = path.match(/^\/aru\/v1\/hosted-collaborators\/([^/]+)\/cognition\/memory-sync$/);
@@ -49,33 +51,34 @@ export function createCollaboratorCognitionHost({
       /^\/aru\/v1\/hosted-collaborators\/([^/]+)\/cognition(?:\/(memories|references)(?:\/([^/]+)(?:\/(archive|restore))?)?)?$/,
     );
     if (!match) return false;
-    const collaborator = collaboratorForId(match[1]);
     const kind = match[2] ?? null;
     const recordId = match[3] ?? null;
     const action = match[4] ?? null;
+    let body;
+    if (req.method === "PUT" || req.method === "POST") {
+      requireDevice();
+      body = await readJSONBody(req, (action ? 64 : 512) * 1024);
+    }
     const device = requireDevice();
+    const collaborator = collaboratorForId(match[1]);
 
     if (!kind && req.method === "GET") {
       sendJSON(res, 200, read(collaborator.collaboratorId));
       return true;
     }
     if (!kind && req.method === "PUT") {
-      const body = await readJSONBody(req, 512 * 1024);
       sendJSON(res, 200, clientInput(() => updateSettings(collaborator.collaboratorId, body, device)));
       return true;
     }
     if (kind && !recordId && req.method === "POST") {
-      const body = await readJSONBody(req, 512 * 1024);
       sendJSON(res, 201, clientInput(() => createRecord(collaborator.collaboratorId, kind, body, device)));
       return true;
     }
     if (kind && recordId && !action && req.method === "PUT") {
-      const body = await readJSONBody(req, 512 * 1024);
       sendJSON(res, 200, clientInput(() => updateRecord(collaborator.collaboratorId, kind, recordId, body, device)));
       return true;
     }
     if (kind && recordId && action && req.method === "POST") {
-      const body = await readJSONBody(req, 64 * 1024);
       sendJSON(res, 200, clientInput(() => setRecordArchived(
         collaborator.collaboratorId,
         kind,

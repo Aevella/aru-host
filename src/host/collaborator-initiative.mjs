@@ -44,38 +44,39 @@ export function createCollaboratorInitiativeHost({
       /^\/aru\/v1\/hosted-collaborators\/([^/]+)\/initiative(?:\/rules(?:\/([^/]+)(?:\/(archive|restore|run))?)?)?$/,
     );
     if (!match) return false;
-    const collaborator = collaboratorForId(match[1]);
     const ruleId = match[2] ?? null;
     const action = match[3] ?? null;
+    let body;
+    if (req.method === "PUT" || req.method === "POST") {
+      requireDevice();
+      body = await readJSONBody(req, (action ? 64 : 128) * 1024);
+    }
     const device = requireDevice();
+    const collaborator = collaboratorForId(match[1]);
 
     if (!ruleId && req.method === "GET") {
       sendJSON(res, 200, read(collaborator.collaboratorId));
       return true;
     }
     if (!ruleId && req.method === "POST") {
-      const body = await readJSONBody(req, 128 * 1024);
       sendJSON(res, 201, clientInput(() => createRule(
         collaborator.collaboratorId, body, device,
       )));
       return true;
     }
     if (ruleId && !action && req.method === "PUT") {
-      const body = await readJSONBody(req, 128 * 1024);
       sendJSON(res, 200, clientInput(() => updateRule(
         collaborator.collaboratorId, ruleId, body, device,
       )));
       return true;
     }
     if (ruleId && (action === "archive" || action === "restore") && req.method === "POST") {
-      const body = await readJSONBody(req, 64 * 1024);
       sendJSON(res, 200, clientInput(() => setArchived(
         collaborator.collaboratorId, ruleId, body, device, action === "archive",
       )));
       return true;
     }
     if (ruleId && action === "run" && req.method === "POST") {
-      const body = await readJSONBody(req, 64 * 1024);
       sendJSON(res, 202, clientInput(() => runRuleNow(
         collaborator, ruleId, body, device,
       )));
