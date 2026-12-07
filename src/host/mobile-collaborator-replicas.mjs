@@ -432,6 +432,15 @@ export function createMobileCollaboratorReplicaHost({
     timer = null;
   }
 
+  function* scheduledRules() {
+    for (const replica of ledger.replicas) {
+      if (executionRevoked(replica.sourceCollaboratorId, replica.epoch)) continue;
+      for (const rule of replica.rules ?? []) {
+        if (rule.enabled && rule.nextFireAt && !rule.inFlightDeliveryId) yield { replica, rule };
+      }
+    }
+  }
+
   function schedule() {
     if (!started) return;
     if (timer) clearTimer(timer);
@@ -440,10 +449,8 @@ export function createMobileCollaboratorReplicaHost({
       timer = setTimer(() => { void runDue(); }, 5_000);
       return;
     }
-    const nextRule = ledger.replicas.filter((replica) => !executionRevoked(replica.sourceCollaboratorId, replica.epoch)).flatMap((replica) => (replica.rules ?? [])
-      .filter((rule) => rule.enabled && rule.nextFireAt && !rule.inFlightDeliveryId)
-      .map((rule) => rule.nextFireAt)).sort((left, right) => left - right)[0];
-    let nextFireAt = nextRule ?? Infinity;
+    let nextFireAt = Infinity;
+    for (const { rule } of scheduledRules()) nextFireAt = Math.min(nextFireAt, rule.nextFireAt);
     for (const entry of recoveries.values()) nextFireAt = Math.min(nextFireAt, entry.due);
     if (!Number.isFinite(nextFireAt)) return;
     timer = setTimer(() => { void runDue(); }, Math.min(Math.max(0, nextFireAt - now()), 2_147_000_000));
@@ -473,16 +480,10 @@ export function createMobileCollaboratorReplicaHost({
         dispatchAdmission(replica, rule, admission.id);
       } else unstartedAdmissions.delete(key);
     }
-    const due = [];
     const timestamp = now();
-    for (const replica of ledger.replicas) {
-      if (executionRevoked(replica.sourceCollaboratorId, replica.epoch)) continue;
-      for (const rule of replica.rules ?? []) {
-        if (rule.enabled && rule.nextFireAt && rule.nextFireAt <= timestamp
-            && !rule.inFlightDeliveryId) {
-          due.push({ replica, rule });
-        }
-      }
+    const due = [];
+    for (const entry of scheduledRules()) {
+      if (entry.rule.nextFireAt <= timestamp) due.push(entry);
     }
     for (const { replica, rule } of due) {
       const deliveryId = `mobiledelivery_${randomUUID()}`;

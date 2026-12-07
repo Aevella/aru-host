@@ -1893,12 +1893,15 @@ function createCollaboratorConversationHost({
 
   function resolveApproval(conversation, approvalId, body, device) {
     const pending = pendingApprovals.get(approvalId);
-    if (pending) conversation = pending.conversation;
+    if (pending && pending.conversation !== conversation) {
+      throw new HttpError(404, "approval.unknown", "unknown approval request");
+    }
     const approval = conversation.approvals.find((candidate) => candidate.approvalId === approvalId);
     if (!approval) throw new HttpError(404, "approval.unknown", "unknown approval request");
     if (approval.state !== "pending") return publicConversation(conversation, true);
     const decision = validatedDecision(body?.decision);
-    if (!pending) {
+    const turn = conversation.activeTurn;
+    if (!pending || !turn || turn.turnId !== approval.turnId || !ACTIVE_STATES.has(turn.state)) {
       throw new HttpError(409, "approval.turn_interrupted", "this approval can no longer resume its turn");
     }
     approval.state = "resolved";
@@ -1906,10 +1909,8 @@ function createCollaboratorConversationHost({
     approval.resolvedAt = now();
     approval.resolvedByDeviceId = device.deviceId;
     pendingApprovals.delete(approvalId);
-    if (conversation.activeTurn?.turnId === approval.turnId && ACTIVE_STATES.has(conversation.activeTurn.state)) {
-      setTurnState(conversation, conversation.approvals.some(item => item.turnId === approval.turnId && item.state === "pending")
-        ? "waitingApproval" : "streaming");
-    }
+    setTurnState(conversation, conversation.approvals.some(item => item.turnId === approval.turnId && item.state === "pending")
+      ? "waitingApproval" : "streaming");
     appendEvent(conversation, "approval.resolved", {
       turnId: approval.turnId,
       approvalId,

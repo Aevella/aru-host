@@ -138,6 +138,15 @@ deferred.shift()();
 let detail = await waitFor((value) => value.pendingApprovalCount === 1);
 assert.equal(detail.activeTurn.state, "waitingApproval");
 assert.equal(detail.approvals[0].kind, "command");
+const other = await call("POST", `/aru/v1/hosted-collaborators/${collaborator.collaboratorId}/conversations`, {
+  title: "Unrelated approval target",
+});
+await assert.rejects(
+  call("POST", `/aru/v1/hosted-collaborators/${collaborator.collaboratorId}/conversations/${other.body.conversationId}/approvals/${detail.approvals[0].approvalId}`,
+    { decision: "allowOnce" }),
+  (error) => error instanceof HttpError && error.status === 404,
+);
+detail = await waitFor((value) => value.pendingApprovalCount === 1);
 await decide(detail.approvals[0].approvalId, "allowOnce");
 
 detail = await waitFor((value) => value.pendingApprovalCount === 1 && value.approvals.length === 2);

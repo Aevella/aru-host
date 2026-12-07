@@ -288,11 +288,9 @@ export function createCollaboratorHost({
 
   // Startup probes run before serving requests. Every live refresh is asynchronous.
   // A manual refresh supersedes older automatic work; only its generation may publish.
-  let probeGeneration = 0;
-  let staleProbeRetry = null;
-  let manualProbeRefresh = null;
+  let activeRefresh = null;
 
-  async function publishDriverProbes(definitions, generation) {
+  async function publishDriverProbes(definitions, refresh) {
     const checkedAt = now();
     const retried = await Promise.all(definitions.map(async (definition) => {
       try {
@@ -302,7 +300,7 @@ export function createCollaboratorHost({
         return { ...unavailableProbe(definition, checkedAt), failure: "version-probe-failed" };
       }
     }));
-    if (generation !== probeGeneration) return;
+    if (refresh !== activeRefresh) return;
     const byId = new Map(retried.map((probe) => [probe.id, probe]));
     const current = new Map(state.agentDriverProbes.map((probe) => [probe.id, probe]));
     state.agentDriverProbes = LOCAL_DRIVER_DEFINITIONS
@@ -313,22 +311,25 @@ export function createCollaboratorHost({
     // --version checks here after the asynchronous inventory probes complete.
   }
 
-  function refreshDriversAsync() {
-    if (manualProbeRefresh) return manualProbeRefresh;
-    const generation = ++probeGeneration;
-    staleProbeRetry = null;
-    const work = publishDriverProbes(LOCAL_DRIVER_DEFINITIONS, generation)
-      .then(() => driverInventory())
-      .finally(() => { if (manualProbeRefresh === work) manualProbeRefresh = null; });
-    manualProbeRefresh = work;
-    return work;
+  function startRefresh(definitions, manual) {
+    const refresh = { manual };
+    activeRefresh = refresh;
+    const publication = publishDriverProbes(definitions, refresh);
+    const result = manual ? publication.then(driverInventory)
+      : publication.catch((error) => { log(`driver probe publication failed: ${error?.message ?? error}`); });
+    refresh.work = result.finally(() => {
+      if (activeRefresh === refresh) activeRefresh = null;
+    });
+    return refresh.work;
   }
 
-  // Reads return the current inventory while one coalesced retry repairs stale,
-  // unready entries. Ready drivers are untouched by automatic retries.
+  function refreshDriversAsync() {
+    if (activeRefresh?.manual) return activeRefresh.work;
+    return startRefresh(LOCAL_DRIVER_DEFINITIONS, true);
+  }
+
   function retryStaleDriverProbes() {
-    if (manualProbeRefresh) return manualProbeRefresh;
-    if (staleProbeRetry) return staleProbeRetry;
+    if (activeRefresh) return activeRefresh.work;
     const probes = new Map(state.agentDriverProbes.map((probe) => [probe.id, probe]));
     const checkedAt = now();
     const stale = LOCAL_DRIVER_DEFINITIONS.filter((definition) => {
@@ -337,12 +338,7 @@ export function createCollaboratorHost({
       if (probe.status === "ready") return false;
       return checkedAt - (Number(probe.checkedAt) || 0) >= driverProbeRetryMs;
     });
-    if (stale.length === 0) return null;
-    const work = publishDriverProbes(stale, probeGeneration)
-      .catch((error) => { log(`driver probe publication failed: ${error?.message ?? error}`); })
-      .finally(() => { if (staleProbeRetry === work) staleProbeRetry = null; });
-    staleProbeRetry = work;
-    return work;
+    return stale.length ? startRefresh(stale, false) : null;
   }
 
   function driverInventory() {
