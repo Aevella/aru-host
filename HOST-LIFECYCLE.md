@@ -710,3 +710,13 @@ rules. If it remains unreadable, mark the execution uncertain, keep it indexed
 for evidence recovery at the next start and release only its matching rule.
 Never retry the model or tools. A failed shared scheduler commit still blocks
 dispatch until its frozen transaction can be recovered. See mobile-storage-recovery.test.mjs.
+
+## Global state checkpoints
+
+The shared state.json remains readable by existing installers. A repeated save
+checks the primary and avoids rotating away a distinct backup. Repair of an
+unchanged but missing or damaged primary preserves that backup. A changed
+revision is stored compactly. The backup may use an independent filesystem
+clone only when its contents match the last admitted revision. Otherwise the
+store writes the verified previous bytes. Failed backup publication prevents
+primary replacement. See state-save.test.mjs and state-startup-smoke.mjs.

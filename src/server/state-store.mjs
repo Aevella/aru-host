@@ -1,4 +1,4 @@
-import { readFileSync, lstatSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync } from "node:fs";
+import { readFileSync, lstatSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, unlinkSync, constants, copyFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 export function createHostStateStore({ statePath, WORKSPACE_JOB_POLICY_SCHEMA, OFFICIAL_DEFAULT_MAXIMUM_RUNTIME_SECONDS }) {
 let lastPersistedState = null;
@@ -85,24 +85,56 @@ function stateReadFailure(reason) {
 }
 
 function saveState(state) {
-  const next = JSON.stringify(state, null, 2);
-  // Only a successfully admitted/saved revision can become the recovery copy.
-  // Never rotate the possibly damaged on-disk primary into the backup.
-  if (lastPersistedState !== null) writeStateFile(`${statePath}.bak`, lastPersistedState);
+  const next = JSON.stringify(state);
+  if (next === lastPersistedState) {
+    // Keep the previous distinct revision. A missing or externally damaged
+    // primary still needs repair even when the in-memory value did not change.
+    try {
+      if (lstatSync(statePath).isFile() && readFileSync(statePath, "utf8") === next) return;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    writeStateFile(statePath, next);
+    return;
+  }
+  if (lastPersistedState !== null) writeStateFile(statePath + ".bak", lastPersistedState, true);
   writeStateFile(statePath, next);
   lastPersistedState = next;
 }
 
-function writeStateFile(destination, contents) {
-  const temporaryPath = `${destination}.${process.pid}.tmp`;
-  const descriptor = openSync(temporaryPath, "w", 0o600);
+function cloneCommittedRevision(path, expected) {
+  // Use independent copy-on-write extents where available. Never hard-link
+  // the backup to a primary another process could later truncate.
   try {
-    writeFileSync(descriptor, contents);
-    fsyncSync(descriptor);
-  } finally { closeSync(descriptor); }
-  renameSync(temporaryPath, destination);
+    const stat = lstatSync(statePath);
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0) return false;
+    copyFileSync(statePath, path, constants.COPYFILE_FICLONE_FORCE | constants.COPYFILE_EXCL);
+  } catch (error) {
+    // Cloning is optional, including on restricted mounts. Publication of
+    // the verified in-memory backup below remains mandatory.
+    if (error.code === "EEXIST") throw error;
+    return false;
+  }
+  if (readFileSync(path, "utf8") === expected) return true;
+  unlinkSync(path);
+  return false;
 }
 
+function writeStateFile(destination, contents, backup = false) {
+  const temporaryPath = destination + "." + randomBytes(12).toString("hex") + ".tmp";
+  try {
+    const cloned = backup && cloneCommittedRevision(temporaryPath, contents);
+    const descriptor = openSync(temporaryPath, cloned ? "r+" : "wx", 0o600);
+    try {
+      if (!cloned) writeFileSync(descriptor, contents);
+      fsyncSync(descriptor);
+    } finally { closeSync(descriptor); }
+    renameSync(temporaryPath, destination);
+  } catch (error) {
+    try { unlinkSync(temporaryPath); } catch { /* Keep the publication error. */ }
+    throw error;
+  }
+}
 
 return { load: loadState, save: saveState };
 }
