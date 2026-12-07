@@ -4,10 +4,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCollaboratorConversationHost } from '../collaborator-conversations.mjs';
-function fixture(t, { start, interrupt, executeTool } = {}) {
+function fixture(t, { start, interrupt, executeTool, onTurnSettled } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aru-turn-cancel-')); t.after(() => rmSync(root, { recursive: true, force: true }));
   const queue = [], handlers = []; let sequence = 0;
-  const host = createCollaboratorConversationHost({ dataDir: root, cancellationWaitMs: 15,
+  const host = createCollaboratorConversationHost({ dataDir: root, onTurnSettled, cancellationWaitMs: 15,
     driverForCollaborator: () => ({ status: () => 'ready', startTurn: async options => { handlers.push(options.handler); return start ? start() : { threadId: 'thread', turnId: `turn${++sequence}` }; }, interrupt: interrupt ?? (async () => {}) }),
     collaboratorForId: id => ({ collaboratorId: id, displayName: id, driverId: 'codex', approvalMode: 'always_allow' }),
     readJSONBody: async req => req.body, sendJSON: (res, status, body) => Object.assign(res, { status, body }),
@@ -102,4 +102,16 @@ test('a late message cannot reopen an archived conversation', async t => {
   await archived;
   assert.ok((await f.call('GET', path)).archivedAt);
   assert.equal(f.queue.length, 0);
+});
+
+test('a throwing settlement listener cannot strand a completed turn', async t => {
+  const f = fixture(t, { onTurnSettled() { throw new Error('offline'); } });
+  const path = await f.conversation();
+  await f.send(path, 'first');
+  await f.queue.shift()();
+  await f.handlers[0].onNotification('turn/completed', { turn: { status: 'completed' } });
+  assert.equal((await f.call('GET', path)).activeTurn.state, 'completed');
+  await f.send(path, 'second');
+  await f.queue.shift()();
+  assert.equal(f.handlers.length, 2);
 });

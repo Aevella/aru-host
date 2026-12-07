@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { statSync, mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -22,6 +22,8 @@ test("computer collaborator reads a phone replica without owning it and Host set
   let triggered = null;
   let response = null;
   const delivered = [];
+  const scheduler = join(directory, "mobile-collaborator-replicas", "records-v2", "scheduler.json");
+  let published;
   const collaborators = new Map([
     ["hostcol_reader", { collaboratorId: "hostcol_reader", displayName: "Computer Aru", driverId: "codex" }],
     ["hostcol_other", { collaboratorId: "hostcol_other", displayName: "Other", driverId: "codex" }],
@@ -36,7 +38,10 @@ test("computer collaborator reads a phone replica without owning it and Host set
       if (!collaborator) throw new HttpError(404, "unknown", "unknown collaborator");
       return collaborator;
     },
-    onDelivery: async event => delivered.push(event.mobileDelivery),
+    onDelivery: async event => {
+      published = statSync(scheduler, { bigint: true }).ino;
+      delivered.push(event.mobileDelivery);
+    },
     maximumRequestBytes: 64 * 1024 * 1024,
     trigger(executor, replica, rule, deliveryId) {
       triggered = { executor, replica, rule, deliveryId };
@@ -129,6 +134,8 @@ test("computer collaborator reads a phone replica without owning it and Host set
     },
     assistantMessage: { content: '<message_meta>{"sent_at":"2026-10-24T01:00:00.000Z","sent_at_unix_ms":1792803600000,"updated_at":"2026-10-24T01:00:00.000Z","updated_at_unix_ms":1792803600000}</message_meta>\nI am here.' },
   });
+  assert.equal(statSync(scheduler, { bigint: true }).ino, published,
+    "notification completion must not republish the scheduler");
   await host.route(
     { method: "GET", url: "/aru/v1/mobile-collaborator-replicas/phone_aru/deliveries?epoch=1" },
     {},

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCollaboratorCognitionHost } from "../collaborator-cognition.mjs";
@@ -76,6 +76,19 @@ try {
     }, device, collaborator),
     (error) => error instanceof HttpError && error.status === 409,
   );
+
+  const file = join(dataDir, "collaborator-cognition", collaborator.collaboratorId + ".json");
+  const original = JSON.parse(readFileSync(file, "utf8"));
+  for (const field of ["memories", "references", "systemPrompt"]) {
+    const damaged = JSON.stringify({ ...original, [field]: { retained: "recoverable" } });
+    writeFileSync(file, damaged);
+    assert.throws(() => host.callSelfTool("aru_collaborator_cognition_update", {
+      expectedRevision: original.revision, systemPrompt: "edit",
+    }, device, collaborator), error => error.code === "cognition.unreadable");
+    assert.equal(readFileSync(file, "utf8"), damaged);
+  }
+  writeFileSync(file, JSON.stringify(original));
+  assert.equal(host.read(collaborator.collaboratorId).revision, original.revision);
 
   console.log("collaborator cognition smoke: ok");
 } finally {

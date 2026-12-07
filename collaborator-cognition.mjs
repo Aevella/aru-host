@@ -443,9 +443,9 @@ function createCollaboratorCognitionHost({
       throw new Error("invalid cognition record");
     }
     value.instructionEnvironment = validatedInstructionEnvironment(value.instructionEnvironment);
-    value.systemPrompt = typeof value.systemPrompt === "string" ? value.systemPrompt : "";
-    value.memories = Array.isArray(value.memories) ? value.memories : [];
-    value.references = Array.isArray(value.references) ? value.references : [];
+    // A malformed stored field may still contain recoverable user data.
+    if (typeof value.systemPrompt !== "string" || !Array.isArray(value.memories)
+        || !Array.isArray(value.references)) throw new Error("invalid cognition content");
     return value;
   }
 

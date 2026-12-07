@@ -2127,8 +2127,8 @@ function createCollaboratorConversationHost({
     appendEvent(conversation, `turn.${outcome}`, event);
     touch(conversation, null);
     saveConversation(conversation);
-    emitTurnSettled(conversation, turn, outcome, failure);
     clearActiveConversation(conversation);
+    emitTurnSettled(conversation, turn, outcome, failure);
   }
 
   function emitTurnSettled(conversation, turn, outcome, failure) {
@@ -2140,7 +2140,7 @@ function createCollaboratorConversationHost({
       turn: publicTurn(turn),
       assistantMessage: assistantMessage ? { ...assistantMessage } : null,
     };
-    void Promise.resolve(onTurnSettled(event)).catch(() => {});
+    void Promise.resolve().then(() => onTurnSettled(event)).catch(() => {});
   }
 
   function clearActiveConversation(conversation) {

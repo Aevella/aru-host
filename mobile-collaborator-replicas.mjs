@@ -1123,6 +1123,7 @@ function createMobileCollaboratorReplicaHost({
         } catch {
           log("mobile collaborator delivery saved; notification failed, phone can fetch it later");
         }
+        return true;
       }
     }
     saveLedger();

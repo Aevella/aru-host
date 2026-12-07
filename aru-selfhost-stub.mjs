@@ -2444,16 +2444,19 @@ function readRawBody(req, limit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    req.on("data", (chunk) => {
+    function receive(chunk) {
       total += chunk.length;
       if (total > limit) {
         reject(new HttpError(413, "package.too_large", "body exceeds limit"));
-        req.destroy();
+        req.off("data", receive);
+        chunks.length = 0;
+        req.resume();
         return;
       }
       chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
+    }
+    req.on("data", receive);
+    req.on("end", () => { if (total <= limit) resolve(Buffer.concat(chunks)); });
     req.on("error", reject);
   });
 }
