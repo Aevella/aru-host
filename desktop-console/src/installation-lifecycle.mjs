@@ -15,13 +15,13 @@ export function createInstallationLifecycle({ platform, readRelease, consoleVers
     let installedVersion = null;
     try { installedVersion = readInstalledVersion(await readInstalled()); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
-    const installed = await platform.hostInstalled();
+    const installed = await platform.hostInstalled(hostCoreRoot);
     if (installedVersion !== release.version || !installed) {
       await platform.runInstaller(hostCoreRoot, release.version);
     } else {
       await platform.validateState(hostCoreRoot);
       if (restart) await platform.restartService();
-      else await platform.startService();
+      else await platform.startService(hostCoreRoot);
       const running = await readManifest(AbortSignal.timeout(3_000)).catch(() => null);
       if (!restart && running && running.releaseVersion !== release.version) await platform.restartService();
     }

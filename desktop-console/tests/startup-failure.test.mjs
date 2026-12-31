@@ -22,7 +22,16 @@ test('a later connection error cannot authorize repair using an earlier stale ve
  let n=0;await assert.rejects(waitForCoreRelease(async()=>{if(!n++)return {...manifest,releaseVersion:'old'};throw new Error('offline');},opts),e=>e.code==='core_unreachable');
 });
 test('retry can recover and identity mismatch still stops admission',async()=>{
- let n=0;assert.deepEqual(await waitForCoreRelease(async()=>{if(!n++)throw new Error('offline');return manifest;},opts),manifest);
+ // Allow a busy worker to resume after the first failure. The dedicated
+ // late-manifest case below still exercises the short deadline.
+ let attempts=0;
+ const recovered=await waitForCoreRelease(async()=>{
+   attempts++;
+   if(attempts===1) throw new Error('offline');
+   return manifest;
+ },{...opts,timeoutMs:2000});
+ assert.deepEqual(recovered,manifest);
+ assert.equal(attempts,2);
  await assert.rejects(waitForCoreRelease(async()=>manifest,{...opts,serverId:'other'}),e=>e.code==='host_identity_changed');
  await assert.rejects(waitForCoreRelease(async()=>({...manifest,releaseVersion:'old'}),opts),e=>e.code==='core_release_mismatch');
 });

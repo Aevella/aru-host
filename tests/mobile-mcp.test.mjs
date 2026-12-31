@@ -48,6 +48,40 @@ function setup(t, options = {}) {
     restart() { host.stop(); host = make(); }, lockWrites(value) { writeFails = value; }, lockRemoval(value) { removeFails = value; } };
 }
 
+test("imported MCP IDs survive replica sync and restart with exact per-rule scope", async t => {
+  const f = setup(t);
+  const selected = "kelivo:mcp:notes.v2", other = "rikkahub:mcp:notes.v2";
+  const data = body([connection(selected), connection(other)]);
+  data.rules[0].mcpServerIds = [selected, selected];
+  data.rules.push({ ...data.rules[0], ruleId: "later", nextFireAt: 5000, mcpServerIds: [other] });
+  const receipt = await f.put(data);
+  assert.equal(receipt.epoch, data.epoch);
+  f.restart();
+  await f.host.runDue();
+  const who = { ...f.identity(), mobileRuleId: "rule" };
+  assert.deepEqual(who.mobileMCPServerIds, [selected]);
+  const remote = (await f.host.mcpTools(who)).filter(item => item.mobileMCP);
+  assert.deepEqual(remote.map(item => item.mobileMCP.serverId), [selected]);
+  const unrelated = { ...remote[0], mobileMCP: { ...remote[0].mobileMCP, serverId: other } };
+  assert.throws(() => f.host.callMCP(unrelated.name, {}, who, { tool: unrelated }), /scope/);
+  await f.host.callMCP(remote[0].name, {}, who, { tool: remote[0] });
+  assert.deepEqual(f.calls.map(call => call.config.id), [selected]);
+});
+
+test("invalid reader and invalid MCP selection fail separately before storage and allow same-grant retry", async t => {
+  const f = setup(t), data = body([connection("rikkahub:mcp:notes")]);
+  await assert.rejects(f.put({ ...data, readerHostCollaboratorIds: ["bad:reader"] }),
+    { status: 400, message: /reader collaborator/ });
+  await assert.rejects(f.put({ ...data, executorHostCollaboratorId: "bad:executor" }),
+    { status: 400, message: /executor collaborator/ });
+  await assert.rejects(f.put({ ...data, rules: [{ ...data.rules[0], mcpServerIds: [123] }] }),
+    { status: 400, message: /rule.mcpServerIds/ });
+  assert.equal(f.secrets.size, 0);
+  assert.equal((await f.put(data)).revision, data.revision);
+  await f.host.runDue();
+  assert.deepEqual(f.identity().mobileMCPServerIds, ["rikkahub:mcp:notes"]);
+});
+
 test("sealed MCP survives restart, discovers and calls without a phone; credentials never enter readable replica", async t => {
   const f = setup(t); await f.put(body()); f.restart(); await f.host.runDue();
   const who = f.identity(), tools = await f.host.mcpTools(who);

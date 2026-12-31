@@ -1,6 +1,6 @@
 import { replicaContinuingOwnDeliveries } from "./replica-continuation.mjs";
 export const replicaStorageVersion = 2;
-import { createMobileMCP } from "./mobile-mcp.mjs";
+import { createMobileMCP, ruleMCPServerIds } from "./mobile-mcp.mjs";
 import { createReplicaRecordStore } from "./replica-record-store.mjs";
 import { assistantDeliveryContent } from "./assistant-delivery-content.mjs";
 import { randomUUID } from "node:crypto";
@@ -167,7 +167,12 @@ export function createMobileCollaboratorReplicaHost({
       const cursor = new URL(req.url, "http://aru.local").searchParams.get("after");
       const page = records.indexed("executions", sourceCollaboratorId, epoch, { after: cursor, limit: 51 });
       if (!page) throw new HttpError(409, "mobile_execution.cursor_stale", "refresh execution history");
-      const executions = page.slice(0, 50);
+      // Keep the durable execution evidence intact, but expose the same authored
+      // text as delivery/chat. This also covers records saved by older Hosts.
+      const executions = page.slice(0, 50).map(execution => ({
+        ...execution,
+        content: execution.content == null ? null : assistantDeliveryContent(execution.content),
+      }));
       sendJSON(res, 200, { schema: "aru.selfhost.mobile-collaborator-execution-inventory.v1",
         sourceCollaboratorId, epoch, executions,
         nextCursor: page.length > 50 ? executions.at(-1).deliveryId : null });
@@ -198,8 +203,15 @@ export function createMobileCollaboratorReplicaHost({
     }
     const epoch = positiveInteger(body.epoch, "epoch");
     const revision = nonnegativeInteger(body.revision, "revision");
-    const readerIds = uniqueIds(body.readerHostCollaboratorIds);
-    const executorHostCollaboratorId = validatedId(body.executorHostCollaboratorId, "executor collaborator");
+    let readerIds, executorHostCollaboratorId, scopedRules;
+    try {
+      readerIds = uniqueReaderIds(body.readerHostCollaboratorIds);
+      executorHostCollaboratorId = validatedId(body.executorHostCollaboratorId, "executor collaborator");
+      if (!Array.isArray(body.rules)) throw new Error("rules must be an array");
+      scopedRules = body.rules.map(rule => ({ ...rule, mcpServerIds: ruleMCPServerIds(rule?.mcpServerIds) }));
+    } catch (error) {
+      throw new HttpError(400, "mobile_replica.scope_invalid", error.message);
+    }
     if (!readerIds.includes(executorHostCollaboratorId)) readerIds.push(executorHostCollaboratorId);
     const prepared = body.mcpConnections === undefined ? undefined : mcp.prepare(body.mcpConnections);
     function admittedSnapshot() {
@@ -245,12 +257,13 @@ export function createMobileCollaboratorReplicaHost({
       memories: validatedRecords(body.memories),
       references: validatedRecords(body.references),
       conversations: validatedConversations(body.conversations),
-      rules: validatedRules(body.rules, current, epoch),
+      rules: validatedRules(scopedRules, current, epoch),
       readerHostCollaboratorIds: readerIds.sort(),
       executorHostCollaboratorId,
       epoch,
       revision,
       generatedAt: positiveInteger(body.generatedAt, "generatedAt"),
+      timeZoneIdentifier: typeof body.timeZoneIdentifier === "string" ? body.timeZoneIdentifier.trim() : null,
       updatedAt: now(),
     };
     value.mcp = body.mcpConnections === undefined
@@ -567,6 +580,7 @@ export function createMobileCollaboratorReplicaHost({
           baseMessageId: event.turn.baseMessageId ?? null,
           basisMessages: validatedContextMessages(event.turn.basisMessages),
           assistantContent,
+          ...(event.toolReceipts === undefined ? {} : { toolReceipts: event.toolReceipts }),
           createdAt: now(),
           replicaRevision: replica.revision,
           acknowledgedAt: null,
@@ -691,7 +705,7 @@ function validatedId(value, field) {
   return text;
 }
 
-function uniqueIds(value) {
+function uniqueReaderIds(value) {
   if (!Array.isArray(value)) throw new Error("readerHostCollaboratorIds must be an array");
   return [...new Set(value.map((item) => validatedId(item, "reader collaborator")))];
 }
@@ -764,7 +778,6 @@ function validatedContextRole(value) {
 }
 
 function validatedRules(value, current, epoch) {
-  if (!Array.isArray(value)) throw new Error("rules must be an array");
   return value.map((item) => {
     const ruleId = validatedId(item?.ruleId, "rule");
     const previous = current?.epoch === epoch
@@ -810,7 +823,7 @@ function validatedRules(value, current, epoch) {
     }
     return {
       ruleId,
-      mcpServerIds: Array.isArray(item.mcpServerIds) ? uniqueIds(item.mcpServerIds) : [],
+      mcpServerIds: item.mcpServerIds,
       conversationMode,
       conversationId,
       title: String(item?.title ?? ""),

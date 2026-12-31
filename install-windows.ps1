@@ -112,19 +112,7 @@ function ReadPointer([string]$pointerPath) {
 
 function StopHostTask {
   if ($SkipStart) { return }
-  $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-  if ($existing) {
-    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    do {
-      $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-      if (-not $task -or $task.State -notin @("Running", "Queued")) { break }
-      Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $deadline)
-    if ($task -and $task.State -in @("Running", "Queued")) {
-      Fail "Host task did not stop; installed files were left in place"
-    }
-  }
+  & $taskTool -Instance $Instance -BaseRoot $BaseRoot -Command task-stop
   $supervisor = Join-Path $PSScriptRoot "run-node.ps1"
   if ((Test-Path -LiteralPath $supervisor) -and (Test-Path -LiteralPath $nodeEnv)) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $supervisor -ConfigFile $nodeEnv -Stop
@@ -133,9 +121,10 @@ function StopHostTask {
 }
 
 if ($Uninstall) {
+  $taskTool = Join-Path $PSScriptRoot "aru-selfhostctl-windows.ps1"
   StopHostTask
   if (-not $SkipStart) {
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    & $taskTool -Instance $Instance -BaseRoot $BaseRoot -Command task-remove
   }
   # Remove junctions before deleting their targets.
   RemoveLink $currentLink
@@ -371,6 +360,8 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail "Host state check failed; previous release was not restarted." }
   }
   AssertStateReadable
+  $taskTool = Join-Path $SourceDir "aru-selfhostctl-windows.ps1"
+  if (-not $SkipStart) { & $taskTool -Instance $Instance -BaseRoot $BaseRoot -Command task-validate }
   $expectedServerId = $null
   $statePath = Join-Path $dataDir "state.json"
   if (Test-Path -LiteralPath $statePath) {
@@ -477,16 +468,6 @@ try {
     "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0..\instances\home\current\aru-selfhostctl-windows.ps1`" %*"
   )
 
-  function RegisterHostTask {
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" `
-      -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$currentLink\run-node.ps1`" -ConfigFile `"$nodeEnv`""
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-      -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) `
-      -StartWhenAvailable -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-  }
-
   function StartHostAndProbe {
     $expectedVersion = $null
     $activeMetadata = Join-Path $currentLink "release.json"
@@ -495,10 +476,9 @@ try {
     }
     $script:lastProbeFailure = "Host did not become ready"
     try {
-      RegisterHostTask
-      Start-ScheduledTask -TaskName $taskName
+      & $taskTool -Instance $Instance -BaseRoot $BaseRoot -Command task-activate
     }
-    catch { $script:lastProbeFailure = "Scheduled Task registration/start failed: $($_.Exception.Message)"; return $false }
+    catch { $script:lastProbeFailure = "host.task_unavailable: Scheduled Task registration/start failed: $($_.Exception.Message)"; return $false }
     for ($attempt = 0; $attempt -lt 60; $attempt++) {
       try {
         $live = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$Port/.well-known/aru.json" -TimeoutSec 2

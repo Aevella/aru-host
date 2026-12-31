@@ -1,7 +1,7 @@
 import { createConversationInventory } from "./conversation-inventory.mjs";
 import { appendStreamChunk, readConversationLedger, checkpointConversation } from "./stream-journal.mjs";
 import { SYNC_SCHEMA, messagePage, syncProjection, publicMessage } from "./conversation-sync.mjs";
-import { replicaInstructions, proactiveReplicaSeed, messageContentWithTime, historyRoleLabel, isoTimestamp, dynamicTool, driverConfigurationFingerprint, collaboratorInstructions, driverApprovalKind, driverApprovalTitle, publicApprovalDetail, driverApprovalResponse, publicDriverItem, publicWorkspacePath } from "./driver-projection.mjs";
+import { replicaTimeZone, replicaInstructions, proactiveReplicaSeed, messageContentWithTime, historyRoleLabel, isoTimestamp, dynamicTool, driverConfigurationFingerprint, collaboratorInstructions, driverApprovalKind, driverApprovalTitle, publicApprovalDetail, driverApprovalResponse, publicDriverItem, publicWorkspacePath } from "./driver-projection.mjs";
 import { createCollaboratorConversationAttachmentHost } from "./attachments.mjs";
 import { createReplicaDeliveryRecovery } from "./replica-delivery-recovery.mjs";
 import { replicaContextMessages } from "./replica-context.mjs";
@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { once } from "node:events";
+import { mobileToolReceipts } from "./mobile-tool-receipts.mjs";
 
 const CONVERSATION_SCHEMA = "aru.selfhost.collaborator-conversation.v1";
 const INVENTORY_SCHEMA = "aru.selfhost.collaborator-conversation-inventory.v1";
@@ -425,7 +426,8 @@ export function createCollaboratorConversationHost({
     );
     // Lets deleting the executing face find and stop this turn.
     conversation.executorCollaboratorId = executor.collaboratorId;
-    for (const item of replicaContextMessages(source?.messages ?? [], triggeredAt)) {
+    conversation.runtimeTimeZoneIdentifier = replicaTimeZone(replica, rule);
+    for (const item of replicaContextMessages(source?.messages ?? [], triggeredAt, undefined, conversation.runtimeTimeZoneIdentifier)) {
       conversation.messages.push({
         messageId: `hostmsg_${randomUUID()}`,
         clientRequestId: null,
@@ -440,7 +442,7 @@ export function createCollaboratorConversationHost({
     saveConversation(conversation);
     return enqueueMessage(conversation, collaborator, {
       clientRequestId: `mobile_initiative_${deliveryId}`,
-      text: proactiveReplicaSeed(rule, triggeredAt, replica.generatedAt),
+      text: proactiveReplicaSeed(rule, triggeredAt, replica.generatedAt, conversation.runtimeTimeZoneIdentifier),
     }, device, {
       role: "system",
       source: "mobile-replica-proactive",
@@ -497,6 +499,7 @@ export function createCollaboratorConversationHost({
         text: messageContentWithTime(
           userMessage,
           userMessage.driverText ?? userMessage.content,
+          conversation.runtimeTimeZoneIdentifier,
         ),
         attachments: projectedAttachments,
         userMessageId: turn.userMessageId,
@@ -650,11 +653,17 @@ export function createCollaboratorConversationHost({
         }, collaborator, { conversationId: conversation.conversationId, turnId: expectedTurn.turnId, signal: execution.signal, tool });
       }
       admitResult();
-      appendEvent(conversation, "tool.completed", {
+      const toolFailed = value?.isError === true;
+      const toolFailure = toolFailed
+        ? (Array.isArray(value.content) ? value.content : []).filter(item => item.type === "text")
+          .map(item => item.text).join("\n").trim() || "MCP tool reported failure"
+        : null;
+      appendEvent(conversation, toolFailed ? "tool.failed" : "tool.completed", {
         turnId: conversation.activeTurn.turnId,
         toolCallId,
         toolName: tool.name,
         title: tool.title ?? tool.name,
+        ...(toolFailed ? { message: toolFailure } : {}),
       });
       setTurnState(conversation, "streaming");
       saveConversation(conversation);
@@ -840,7 +849,7 @@ export function createCollaboratorConversationHost({
         && item.messageId !== currentTurn.assistantMessageId
         && item.status === "completed"
         && item.content)
-      .map((item) => `${historyRoleLabel(item.role)}: ${messageContentWithTime(item)}`)
+      .map((item) => `${historyRoleLabel(item.role)}: ${messageContentWithTime(item, item.content, conversation.runtimeTimeZoneIdentifier)}`)
       .join("\n\n");
   }
 
@@ -850,7 +859,7 @@ export function createCollaboratorConversationHost({
         && item.messageId !== currentTurn.assistantMessageId
         && item.status === "completed"
         && item.content)
-      .map((item) => ({ role: item.role, content: messageContentWithTime(item) }));
+      .map((item) => ({ role: item.role, content: messageContentWithTime(item, item.content, conversation.runtimeTimeZoneIdentifier) }));
   }
 
   function recoverInterruptedConversations() {
@@ -942,6 +951,7 @@ export function createCollaboratorConversationHost({
       conversation: publicConversation(conversation, true),
       turn: publicTurn(turn),
       assistantMessage: assistantMessage ? { ...assistantMessage } : null,
+      ...(turn.source === "mobile-replica-proactive" ? { toolReceipts: mobileToolReceipts(conversation, turn) } : {}),
     };
     void Promise.resolve().then(() => onTurnSettled(event)).catch(() => {});
   }

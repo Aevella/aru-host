@@ -12,6 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 if ($env:OS -ne "Windows_NT") { Write-Error "windows-installer-smoke requires Windows"; exit 1 }
 
+& (Join-Path $PSScriptRoot "windows-task-admission.test.ps1")
 $selfhost = Split-Path -Parent $PSScriptRoot
 $baseRoot = Join-Path ([IO.Path]::GetTempPath()) ("aru-windows-smoke-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $installer = Join-Path $selfhost "install-windows.ps1"

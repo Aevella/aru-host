@@ -80,19 +80,88 @@ function SwapLink([string]$linkPath, [string]$target, [string]$pointerPath) {
   [IO.File]::WriteAllText($pointerPath, ([IO.Path]::GetFileName($target) + "`n"), [Text.UTF8Encoding]::new($false))
 }
 
-function StopHostTask {
-  # Stop-ScheduledTask requests termination asynchronously. Starting while the
-  # old task is still Running is silently ignored by MultipleInstances=IgnoreNew.
-  Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+# Shared by Console (even before installation), installer and control tool.
+# Use Task Scheduler directly so PowerShell's ScheduledTasks module and its
+# CIM provider need not load. Only ERROR_FILE_NOT_FOUND means "not installed".
+$taskRunnerPath = Join-Path $instanceRoot "current\run-node.ps1"
+
+function ConnectHostScheduler {
+  try {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    return $scheduler
+  } catch { throw "host.task_unavailable" }
+}
+
+function ReadHostTask {
+  $folder = (ConnectHostScheduler).GetFolder("\")
+  try { $registered = $folder.GetTask($taskName) }
+  catch {
+    if ($_.Exception.GetBaseException().HResult -eq -2147024894) { return $null }
+    throw "host.task_unavailable"
+  }
+  $actions = $registered.Definition.Actions
+  if ($actions.Count -ne 1) { throw "host.task_conflict" }
+  $action = $actions.Item(1)
+  if ($action.Type -ne 0 -or [IO.Path]::GetFileName($action.Path) -ine "powershell.exe" -or
+      !$action.Arguments.Contains('"' + $taskRunnerPath + '"') -or
+      !$action.Arguments.Contains('"' + $nodeEnv + '"')) {
+    throw "host.task_conflict"
+  }
+  return $registered
+}
+
+function WaitHostTaskStopped {
+  $task = ReadHostTask
+  # TASK_STATE_QUEUED = 2, TASK_STATE_RUNNING = 4. Stop is asynchronous.
+  if (!$task -or $task.State -notin @(2,4)) { return }
+  $task.Stop(0)
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
   do {
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    if (-not $task -or $task.State -notin @("Running", "Queued")) { break }
     Start-Sleep -Milliseconds 100
+    $task = ReadHostTask
+    if (!$task -or $task.State -notin @(2,4)) { return }
   } while ([DateTime]::UtcNow -lt $deadline)
-  if ($task -and $task.State -in @("Running", "Queued")) {
-    Fail "Host task did not stop; no replacement was started"
-  }
+  throw "host.task_unavailable: Host task did not stop"
+}
+
+function RemoveHostTask {
+  if (ReadHostTask) { (ConnectHostScheduler).GetFolder("\").DeleteTask($taskName, 0) }
+}
+
+function RegisterHostTask {
+  $existing = ReadHostTask
+  $service = ConnectHostScheduler
+  $definition = $service.NewTask(0)
+  $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $definition.Principal.UserId = $user
+  $definition.Principal.LogonType = 3 # interactive token, no password
+  $trigger = $definition.Triggers.Create(9) # logon
+  $trigger.UserId = $user
+  $action = $definition.Actions.Create(0) # execute
+  $action.Path = "powershell.exe"
+  $action.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$taskRunnerPath`" -ConfigFile `"$nodeEnv`""
+  $settings = $definition.Settings
+  $settings.DisallowStartIfOnBatteries = $false
+  $settings.StopIfGoingOnBatteries = $false
+  $settings.ExecutionTimeLimit = "PT0S"
+  $settings.RestartInterval = "PT1M"
+  $settings.RestartCount = 10
+  $settings.StartWhenAvailable = $true
+  $settings.MultipleInstances = 2 # ignore new
+  # Create or update explicitly. A task appearing after a missing read is not ours.
+  $flags = if ($existing) { 4 } else { 2 }
+  $service.GetFolder("\").RegisterTaskDefinition($taskName, $definition, $flags, $user, $null, 3) | Out-Null
+}
+
+function StartHostTask {
+  $task = ReadHostTask
+  if (!$task) { throw "host.task_unavailable" }
+  $task.Run($null) | Out-Null
+}
+
+function StopHostTask {
+  WaitHostTaskStopped
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $currentLink "run-node.ps1") -ConfigFile $nodeEnv -Stop
   if ($LASTEXITCODE -ne 0) { Fail "Host native process did not stop" }
 }
@@ -102,10 +171,10 @@ function StatusCommand {
   $release = ReadPointer $currentPointer
   if (-not $release) { $release = "(none)" }
   Write-Host "release: $release"
-  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  $task = ReadHostTask
   if ($task) {
-    $info = $task | Get-ScheduledTaskInfo
-    Write-Host "task: $($task.State) (last result $($info.LastTaskResult), last run $($info.LastRunTime))"
+    $state = @("Unknown","Disabled","Queued","Ready","Running")[[int]$task.State]
+    Write-Host "task: $state (last result $($task.LastTaskResult), last run $($task.LastRunTime))"
   } else {
     Write-Host "task: not registered"
   }
@@ -121,7 +190,7 @@ function PairingCommand {
       ForEach-Object { $_.Line })
   }
   StopHostTask
-  Start-ScheduledTask -TaskName $taskName
+  StartHostTask
   for ($attempt = 0; $attempt -lt 60; $attempt++) {
     if (Test-Path -LiteralPath $logFile) {
       $link = Select-String -LiteralPath $logFile -Pattern "^aru://pair\?" -ErrorAction SilentlyContinue |
@@ -146,8 +215,8 @@ function DoctorCommand {
   $release = ReadPointer $currentPointer
   if (-not $release) { $release = "(none)" }
   Write-Host "release: $release"
-  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-  if ($task -and $task.State -eq "Running") { Write-Host "task: running" }
+  $task = ReadHostTask
+  if ($task -and $task.State -eq 4) { Write-Host "task: running" }
   else { Write-Host "task: not running"; $failed = $true }
   $nodeBinary = $node["ARU_NODE_BINARY"]
   if ($nodeBinary -and (Get-Command $nodeBinary -ErrorAction SilentlyContinue)) {
@@ -214,7 +283,7 @@ function RollbackCommand {
   StopHostTask
   SwapLink (Join-Path $instanceRoot "previous") $currentTarget $previousPointer
   SwapLink $currentLink $previousTarget $currentPointer
-  Start-ScheduledTask -TaskName $taskName
+  StartHostTask
   Write-Host "rolled back to $previous"
 }
 
@@ -230,7 +299,7 @@ function UninstallCommand([string[]]$extra) {
 function RestartCommand {
   RequireInstalled
   StopHostTask
-  Start-ScheduledTask -TaskName $taskName
+  StartHostTask
 }
 
 function SetupRuntimeCommand {
@@ -242,6 +311,15 @@ function SetupRuntimeCommand {
 }
 
 switch ($Command) {
+  "task-inspect" {
+    if (ReadHostTask) { [Console]::Out.Write("ready") }
+    else { [Console]::Out.Write("missing") }
+  }
+  "task-validate" { ReadHostTask | Out-Null }
+  "task-start" { StartHostTask }
+  "task-stop" { WaitHostTaskStopped }
+  "task-remove" { RemoveHostTask }
+  "task-activate" { RegisterHostTask; StartHostTask }
   "setup-runtime" { SetupRuntimeCommand }
   "restart" { RestartCommand }
 

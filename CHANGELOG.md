@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.39.4
+
+- Accept imported MCP connection identifiers in phone delegation rules while preserving reader checks.
+- Use the phone's local time in proactive context and deliver tool status to compatible clients.
+- Hide standalone timestamp envelopes in execution history without changing stored records.
+- Use Windows Task Scheduler directly for installation and startup, and keep pairing intact on task errors.
+- See [upgrade instructions](docs/releases/0.39.4.md).
+
 ## 0.39.3
 
 - Journal streamed replies and reuse conversation summaries for lists and attachment requests.

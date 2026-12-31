@@ -51,13 +51,33 @@ export function createWindowsPlatform({
     });
   }
 
+  function taskFailure(error, taskOnly = false) {
+    const detail = [error.stderr, error.message].join(" ");
+    if (detail.includes("host.task_conflict")) return new Error("host.task_conflict");
+    if (taskOnly || /host\.task_unavailable|CouldNotAutoloadMatchingModule.*ScheduledTasks|(?:Get|Start|Stop|Register)-ScheduledTask/i.test(detail)) {
+      return new Error("host.task_unavailable");
+    }
+    return error;
+  }
+
+  async function runTask(hostCoreRoot, operation) {
+    try {
+      return await execFile(POWERSHELL, [...POWERSHELL_FLAGS,
+        "-File", join(hostCoreRoot, "aru-selfhostctl-windows.ps1"),
+        "-Instance", "home", "-BaseRoot", baseRoot, "-Command", operation,
+      ], { timeout: 30_000, windowsHide: true });
+    } catch (error) {
+      throw taskFailure(error, true);
+    }
+  }
+
   function runControl(args, options = {}) {
     return execFile(POWERSHELL, [...POWERSHELL_FLAGS, "-File", controlScript, "-Instance", "home", ...args], {
       timeout: 60_000,
       maxBuffer: 2 * 1024 * 1024,
       windowsHide: true,
       ...options,
-    });
+    }).catch(error => { throw taskFailure(error); });
   }
 
   return {
@@ -66,20 +86,11 @@ export function createWindowsPlatform({
     nodeEnvPath: join(instanceRoot, "config", "node.env"),
     installEnvPath,
 
-    async hostInstalled() {
-      // A same-version file receipt can survive a failed task registration.
-      // Enumeration failures are unreadable state, never permission to reinstall.
-      const { stdout } = await runPowerShellCommand([
-        "$ErrorActionPreference='Stop'",
-        `$t=Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq ${psQuote(taskName)} -and $_.TaskPath -eq '\\' }`,
-        "if(!$t){[Console]::Out.Write('missing');exit 0}",
-        `$runner=${psQuote(join(currentRoot, "run-node.ps1"))}`,
-        `$config=${psQuote(join(instanceRoot, "config", "node.env"))}`,
-        "if(@($t.Actions).Count -ne 1 -or !$t.Actions[0].Arguments.Contains($runner) -or !$t.Actions[0].Arguments.Contains($config)){throw 'Host task belongs to a different installation; preserve it and select the correct installation'}",
-        "[Console]::Out.Write('ready')",
-      ].join('; '));
+    async hostInstalled(hostCoreRoot) {
+      // Inspect the exact task even when the installed scripts are absent or old.
+      const { stdout } = await runTask(hostCoreRoot, "task-inspect");
       if (stdout.trim() === "missing") return false;
-      if (stdout.trim() !== "ready") throw new Error("Host task inspection returned an invalid result");
+      if (stdout.trim() !== "ready") throw new Error("host.task_unavailable");
       return fileExists(controlScript);
     },
 
@@ -90,7 +101,7 @@ export function createWindowsPlatform({
         "-SourceDir", hostCoreRoot,
         "-Instance", "home",
         "-ReleaseVersion", releaseVersion,
-      ], { timeout: 300_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+      ], { timeout: 300_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }).catch(error => { throw taskFailure(error); });
     },
 
     async validateState(hostCoreRoot) {
@@ -108,8 +119,8 @@ export function createWindowsPlatform({
       return runControl(["setup-runtime"], { timeout: 0 });
     },
 
-    async startService() {
-      await runPowerShellCommand(`Start-ScheduledTask -TaskName ${psQuote(taskName)}`);
+    async startService(hostCoreRoot) {
+      await runTask(hostCoreRoot, "task-start");
     },
 
     async restartService() {

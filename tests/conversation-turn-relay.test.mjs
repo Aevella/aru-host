@@ -9,12 +9,22 @@ import {
   SUPPORTED_CONVERSATION_TURN_PROTOCOLS,
 } from "../conversation-turn-relay.mjs";
 
+// Wait for the relay's observable transition, independent of worker scheduling.
+async function waitForTransition(check) {
+  const deadline = Date.now() + 5000;
+  while (!await check()) {
+    assert.ok(Date.now() < deadline, "relay did not reach the expected state");
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
 test("multi-megabyte durable turn submission is idempotent and never persists provider secrets", async () => {
   const root = mkdtempSync(join(tmpdir(), "aru-turn-relay-"));
   const statePath = join(root, "state.json");
   const state = { conversationTurns: [] };
   const responses = [];
   let fetchCount = 0;
+  let finishStream;
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async (_url, request) => {
     fetchCount += 1;
@@ -23,10 +33,10 @@ test("multi-megabyte durable turn submission is idempotent and never persists pr
     const stream = new ReadableStream({
       start(controller) {
         controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"好"}}]}\n\n'));
-        setTimeout(() => {
+        finishStream = () => {
           controller.enqueue(encoder.encode('data: [DONE]\n\n'));
           controller.close();
-        }, 35);
+        };
       },
     });
     return new Response(stream, {
@@ -71,11 +81,14 @@ test("multi-megabyte durable turn submission is idempotent and never persists pr
     assert.equal(responses[0].status, 202);
     assert.equal(responses[1].body.turnId, responses[0].body.turnId);
     const statusPath = `/aru/v1/conversation-turns/${responses[0].body.turnId}`;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    await relay.route({ method: "GET" }, {}, statusPath, () => device);
+    await waitForTransition(async () => {
+      await relay.route({ method: "GET" }, {}, statusPath, () => device);
+      return Boolean(responses.at(-1).body.resultBase64);
+    });
     assert.equal(responses.at(-1).body.state, "running");
     assert.match(Buffer.from(responses.at(-1).body.resultBase64, "base64").toString(), /好/);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    finishStream();
+    await waitForTransition(() => state.conversationTurns[0].state === "succeeded");
     assert.equal(fetchCount, 1);
     assert.equal(state.conversationTurns[0].state, "succeeded");
     assert.equal(state.conversationTurns[0].notificationTitle, "Astra");
@@ -225,7 +238,7 @@ test("provider failures retain a bounded redacted diagnostic", async () => {
         },
       },
     }, {}, "/aru/v1/conversation-turns", () => device);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForTransition(() => state.conversationTurns[0].state === "failed");
     assert.equal(state.conversationTurns[0].state, "failed");
     assert.match(state.conversationTurns[0].failureMessage, /system messages must be first/);
     assert.match(state.conversationTurns[0].failureMessage, /\[redacted\]/);
@@ -274,7 +287,7 @@ test("interrupted upload is diagnosed before admission and retry does not duplic
     interrupted = false;
     await relay.route(req, {}, "/aru/v1/conversation-turns", () => ({ deviceId: "device-one" }));
     await relay.route(req, {}, "/aru/v1/conversation-turns", () => ({ deviceId: "device-one" }));
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await waitForTransition(() => state.conversationTurns[0].state === "succeeded");
     assert.equal(state.conversationTurns.length, 1);
     assert.equal(fetchCount, 1);
     assert.equal(state.conversationTurns[0].state, "succeeded");

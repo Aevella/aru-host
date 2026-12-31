@@ -139,9 +139,9 @@ test("windows platform owns scheduled-task lifetime and DPAPI credential outlet"
 
   assert.match(platform.nodeEnvPath, /AruHost[\\/]instances[\\/]home[\\/]config[\\/]node\.env$/);
 
-  await platform.startService();
+  await platform.startService("HostCore");
   assert.equal(calls.at(-1)[0], "powershell.exe");
-  assert.match(calls.at(-1)[1].join(" "), /Start-ScheduledTask -TaskName 'Aru Host \(home\)'/);
+  assert.deepEqual(calls.at(-1)[1].slice(-2), ["-Command", "task-start"]);
 
   await platform.runInstaller("C:\\Resources\\HostCore", "0.30.0");
   const installerArgs = calls.at(-1)[1];

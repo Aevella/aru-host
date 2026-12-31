@@ -344,16 +344,41 @@ function replicaInstructions(replica) {
   ].filter(Boolean).join("\n\n");
 }
 
-function proactiveReplicaSeed(rule, triggeredAt, replicaGeneratedAt) {
+// Older phone clients may omit the display zone. A daily schedule can supply
+// it; otherwise preserve UTC explicitly rather than guessing the server's zone.
+function replicaTimeZone(replica, rule) {
+  for (const value of [replica.timeZoneIdentifier, rule.scheduleTimeZoneIdentifier]) {
+    if (typeof value !== "string" || !value.trim()) continue;
+    try { return new Intl.DateTimeFormat("en", { timeZone: value.trim() }).resolvedOptions().timeZone; }
+    catch { /* Try the older client's schedule zone. */ }
+  }
+  return null;
+}
+
+function localTimestamp(value, timeZone) {
+  if (!timeZone || !isoTimestamp(value)) return null;
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(Number(value))).map(part => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
+function proactiveReplicaSeed(rule, triggeredAt, replicaGeneratedAt, timeZone = replicaTimeZone({}, rule)) {
   const clock = {
     triggered_at: isoTimestamp(triggeredAt),
     triggered_at_unix_ms: triggeredAt,
-    time_zone: String(rule.scheduleTimeZoneIdentifier ?? "UTC"),
+    time_zone: timeZone ?? "UTC",
+    local_time_known: timeZone !== null,
+    triggered_at_local: localTimestamp(triggeredAt, timeZone),
     replica_generated_at: isoTimestamp(replicaGeneratedAt),
     replica_generated_at_unix_ms: replicaGeneratedAt,
   };
   return [
     `<runtime_clock>${JSON.stringify(clock)}</runtime_clock>`,
+    timeZone
+      ? "Use runtime_clock.time_zone and the *_local fields when referring to the user's local time; timestamps ending in Z are UTC instants."
+      : "The phone's local time zone is unavailable. Z timestamps are UTC; do not present their hour as the user's local hour.",
     "This is a scheduled proactive turn. Decide what is genuinely worth saying now and reply directly to the user.",
     rule.title ? `Rule: ${rule.title}` : "",
     rule.goal ? `Goal: ${rule.goal}` : "",
@@ -361,13 +386,18 @@ function proactiveReplicaSeed(rule, triggeredAt, replicaGeneratedAt) {
   ].filter(Boolean).join("\n");
 }
 
-function messageContentWithTime(message, content = message.content) {
+function messageContentWithTime(message, content = message.content, timeZone = null) {
   const metadata = {
     sent_at: isoTimestamp(message.createdAt),
     sent_at_unix_ms: Number(message.createdAt),
     updated_at: isoTimestamp(message.updatedAt),
     updated_at_unix_ms: Number(message.updatedAt),
   };
+  if (timeZone) Object.assign(metadata, {
+    time_zone: timeZone,
+    sent_at_local: localTimestamp(message.createdAt, timeZone),
+    updated_at_local: localTimestamp(message.updatedAt, timeZone),
+  });
   return `<message_meta>${JSON.stringify(metadata)}</message_meta>\n${String(content ?? "")}`;
 }
 
@@ -500,7 +530,7 @@ function publicWorkspacePath(value, workspace) {
   }
   return basename(path);
 }
-return { replicaInstructions, proactiveReplicaSeed, messageContentWithTime, historyRoleLabel, isoTimestamp, validatedReplicaRole, dynamicTool, driverConfigurationFingerprint, collaboratorInstructions, driverApprovalKind, driverApprovalTitle, publicApprovalDetail, driverApprovalResponse, publicDriverItem, publicWorkspacePath };
+return { replicaTimeZone, replicaInstructions, proactiveReplicaSeed, messageContentWithTime, historyRoleLabel, isoTimestamp, validatedReplicaRole, dynamicTool, driverConfigurationFingerprint, collaboratorInstructions, driverApprovalKind, driverApprovalTitle, publicApprovalDetail, driverApprovalResponse, publicDriverItem, publicWorkspacePath };
 })();
 
 // src/conversations/attachment-chunks.mjs
@@ -1067,8 +1097,32 @@ function mimeTypeForPath(path) {
 return { createCollaboratorConversationAttachmentHost };
 })();
 
+// src/conversations/mobile-tool-receipts.mjs
+const module9 = (() => {
+// Status evidence only. Arguments, provider payloads and credentials do not
+// belong in mobile delivery, and these receipts are not protocol replay data.
+function mobileToolReceipts(conversation, turn) {
+  const receipts = new Map();
+  for (const event of conversation.events ?? []) {
+    const p = event.payload;
+    if (p?.turnId !== turn.turnId || !p.toolCallId || !p.toolName) continue;
+    if (!["tool.started", "tool.completed", "tool.failed"].includes(event.kind)) continue;
+    const previous = receipts.get(p.toolCallId);
+    receipts.set(p.toolCallId, {
+      toolCallId: p.toolCallId, toolName: p.toolName, title: p.title || p.toolName,
+      status: event.kind === "tool.completed" ? "complete" : event.kind === "tool.failed" ? "failed" : "interrupted",
+      failure: event.kind === "tool.failed" ? p.message ?? null : null,
+      createdAt: previous?.createdAt ?? event.at, updatedAt: event.at,
+    });
+  }
+  return [...receipts.values()];
+}
+return { mobileToolReceipts };
+})();
+
 // src/conversations/replica-delivery-recovery.mjs
 const module8 = (() => {
+const { mobileToolReceipts } = module9;
 function createReplicaDeliveryRecovery({ loadConversations, publicConversation, publicTurn, message }) {
   // Startup-only reconciliation of the delivery owner's outstanding attempts.
   // Conversation storage owns completion evidence; callers never read its files.
@@ -1085,7 +1139,7 @@ function createReplicaDeliveryRecovery({ loadConversations, publicConversation, 
     if (turn.state === "completed" && (!assistant || assistant.status !== "completed")) return null;
     return { outcome: turn.state === "completed" ? "completed" : turn.state === "failed" ? "failed" : "interrupted", failure: turn.failure ?? null,
       conversation: publicConversation(conversation, true),
-      turn: publicTurn(turn), assistantMessage: assistant ? { ...assistant } : null };
+      turn: publicTurn(turn), toolReceipts: mobileToolReceipts(conversation, turn), assistantMessage: assistant ? { ...assistant } : null };
   }
 
 }
@@ -1093,7 +1147,7 @@ return { createReplicaDeliveryRecovery };
 })();
 
 // src/conversations/replica-context.mjs
-const module9 = (() => {
+const module10 = (() => {
 const { messageContentWithTime, historyRoleLabel, validatedReplicaRole } = module5;
 
 // A history-only admission budget, not a model-specific token/window claim.
@@ -1104,15 +1158,15 @@ const { messageContentWithTime, historyRoleLabel, validatedReplicaRole } = modul
 const REPLICA_HISTORY_BYTES = 64 * 1024;
 const OMITTED_PREFIX = "[Earlier content of this message omitted from model context.]\n";
 
-function historyBytes(message) {
-  const content = messageContentWithTime(message);
+function historyBytes(message, timeZone) {
+  const content = messageContentWithTime(message, message.content, timeZone);
   return Math.max(
     Buffer.byteLength(`${historyRoleLabel(message.role)}: ${content}\n\n`),
     Buffer.byteLength(JSON.stringify({ role: message.role, content })) + 1,
   );
 }
 
-function replicaContextMessages(messages, timestamp, budget = REPLICA_HISTORY_BYTES) {
+function replicaContextMessages(messages, timestamp, budget = REPLICA_HISTORY_BYTES, timeZone = null) {
   const selected = [];
   // Include the structured history array delimiters as well as per-row framing.
   let remaining = Math.max(0, budget - 2);
@@ -1125,7 +1179,7 @@ function replicaContextMessages(messages, timestamp, budget = REPLICA_HISTORY_BY
       createdAt: Number(item.createdAt) || timestamp,
       updatedAt: Number(item.updatedAt) || Number(item.createdAt) || timestamp,
     };
-    const cost = historyBytes(message);
+    const cost = historyBytes(message, timeZone);
     if (cost <= remaining) {
       selected.push(message);
       remaining -= cost;
@@ -1144,7 +1198,7 @@ function replicaContextMessages(messages, timestamp, budget = REPLICA_HISTORY_BY
         // UTF-8 continuation bytes cannot start a valid retained suffix.
         while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
         const candidate = { ...message, content: OMITTED_PREFIX + bytes.subarray(start).toString("utf8") };
-        if (historyBytes(candidate) <= remaining) {
+        if (historyBytes(candidate, timeZone) <= remaining) {
           fitted = candidate;
           low = length + 1;
         } else high = length - 1;
@@ -1159,7 +1213,7 @@ return { REPLICA_HISTORY_BYTES, replicaContextMessages };
 })();
 
 // src/conversations/turn-execution.mjs
-const module10 = (() => {
+const module11 = (() => {
 // Runtime of one admitted turn. Durable state and projection stay in the
 // conversation owner; this object only holds cancellable work and its receipts.
 function createTurnExecution() {
@@ -1203,7 +1257,7 @@ return { createTurnExecution, waitForTurnStop };
 })();
 
 // src/conversations/collaborator-conversation-lifecycle.mjs
-const module11 = (() => {
+const module12 = (() => {
 // Metadata lifecycle, independent of message execution. A running turn must be
 // stopped through its owner before its conversation can leave the live list.
 function mutateConversationLifecycle({ conversation, body, deleting, deviceId, now, save, HttpError }) {
@@ -1231,12 +1285,12 @@ const module0 = (() => {
 const { createConversationInventory } = module1;
 const { appendStreamChunk, readConversationLedger, checkpointConversation } = module2;
 const { SYNC_SCHEMA, messagePage, syncProjection, publicMessage } = module3;
-const { replicaInstructions, proactiveReplicaSeed, messageContentWithTime, historyRoleLabel, isoTimestamp, dynamicTool, driverConfigurationFingerprint, collaboratorInstructions, driverApprovalKind, driverApprovalTitle, publicApprovalDetail, driverApprovalResponse, publicDriverItem, publicWorkspacePath } = module5;
+const { replicaTimeZone, replicaInstructions, proactiveReplicaSeed, messageContentWithTime, historyRoleLabel, isoTimestamp, dynamicTool, driverConfigurationFingerprint, collaboratorInstructions, driverApprovalKind, driverApprovalTitle, publicApprovalDetail, driverApprovalResponse, publicDriverItem, publicWorkspacePath } = module5;
 const { createCollaboratorConversationAttachmentHost } = module6;
 const { createReplicaDeliveryRecovery } = module8;
-const { replicaContextMessages } = module9;
-const { createTurnExecution, waitForTurnStop } = module10;
-const { mutateConversationLifecycle } = module11;
+const { replicaContextMessages } = module10;
+const { createTurnExecution, waitForTurnStop } = module11;
+const { mutateConversationLifecycle } = module12;
 const { createHash, randomUUID } = node2;
 const {
   copyFileSync,
@@ -1251,6 +1305,7 @@ const {
 } = node0;
 const { basename, dirname, extname, isAbsolute, join, relative, resolve } = node1;
 const { once } = node3;
+const { mobileToolReceipts } = module9;
 
 const CONVERSATION_SCHEMA = "aru.selfhost.collaborator-conversation.v1";
 const INVENTORY_SCHEMA = "aru.selfhost.collaborator-conversation-inventory.v1";
@@ -1655,7 +1710,8 @@ function createCollaboratorConversationHost({
     );
     // Lets deleting the executing face find and stop this turn.
     conversation.executorCollaboratorId = executor.collaboratorId;
-    for (const item of replicaContextMessages(source?.messages ?? [], triggeredAt)) {
+    conversation.runtimeTimeZoneIdentifier = replicaTimeZone(replica, rule);
+    for (const item of replicaContextMessages(source?.messages ?? [], triggeredAt, undefined, conversation.runtimeTimeZoneIdentifier)) {
       conversation.messages.push({
         messageId: `hostmsg_${randomUUID()}`,
         clientRequestId: null,
@@ -1670,7 +1726,7 @@ function createCollaboratorConversationHost({
     saveConversation(conversation);
     return enqueueMessage(conversation, collaborator, {
       clientRequestId: `mobile_initiative_${deliveryId}`,
-      text: proactiveReplicaSeed(rule, triggeredAt, replica.generatedAt),
+      text: proactiveReplicaSeed(rule, triggeredAt, replica.generatedAt, conversation.runtimeTimeZoneIdentifier),
     }, device, {
       role: "system",
       source: "mobile-replica-proactive",
@@ -1727,6 +1783,7 @@ function createCollaboratorConversationHost({
         text: messageContentWithTime(
           userMessage,
           userMessage.driverText ?? userMessage.content,
+          conversation.runtimeTimeZoneIdentifier,
         ),
         attachments: projectedAttachments,
         userMessageId: turn.userMessageId,
@@ -1880,11 +1937,17 @@ function createCollaboratorConversationHost({
         }, collaborator, { conversationId: conversation.conversationId, turnId: expectedTurn.turnId, signal: execution.signal, tool });
       }
       admitResult();
-      appendEvent(conversation, "tool.completed", {
+      const toolFailed = value?.isError === true;
+      const toolFailure = toolFailed
+        ? (Array.isArray(value.content) ? value.content : []).filter(item => item.type === "text")
+          .map(item => item.text).join("\n").trim() || "MCP tool reported failure"
+        : null;
+      appendEvent(conversation, toolFailed ? "tool.failed" : "tool.completed", {
         turnId: conversation.activeTurn.turnId,
         toolCallId,
         toolName: tool.name,
         title: tool.title ?? tool.name,
+        ...(toolFailed ? { message: toolFailure } : {}),
       });
       setTurnState(conversation, "streaming");
       saveConversation(conversation);
@@ -2070,7 +2133,7 @@ function createCollaboratorConversationHost({
         && item.messageId !== currentTurn.assistantMessageId
         && item.status === "completed"
         && item.content)
-      .map((item) => `${historyRoleLabel(item.role)}: ${messageContentWithTime(item)}`)
+      .map((item) => `${historyRoleLabel(item.role)}: ${messageContentWithTime(item, item.content, conversation.runtimeTimeZoneIdentifier)}`)
       .join("\n\n");
   }
 
@@ -2080,7 +2143,7 @@ function createCollaboratorConversationHost({
         && item.messageId !== currentTurn.assistantMessageId
         && item.status === "completed"
         && item.content)
-      .map((item) => ({ role: item.role, content: messageContentWithTime(item) }));
+      .map((item) => ({ role: item.role, content: messageContentWithTime(item, item.content, conversation.runtimeTimeZoneIdentifier) }));
   }
 
   function recoverInterruptedConversations() {
@@ -2172,6 +2235,7 @@ function createCollaboratorConversationHost({
       conversation: publicConversation(conversation, true),
       turn: publicTurn(turn),
       assistantMessage: assistantMessage ? { ...assistantMessage } : null,
+      ...(turn.source === "mobile-replica-proactive" ? { toolReceipts: mobileToolReceipts(conversation, turn) } : {}),
     };
     void Promise.resolve().then(() => onTurnSettled(event)).catch(() => {});
   }

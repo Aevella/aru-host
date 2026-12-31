@@ -15,3 +15,11 @@ export function driverGuidance(drivers, locale = "en") {
 export function activeCollaborators(inventory) {
   return inventory.collaborators.filter(item => item.archivedAt == null);
 }
+
+// These failures precede authentication. Pairing again cannot repair them.
+export function bootstrapFailureKey(message) {
+  if (message.includes("host.state_unreadable")) return "stateUnreadable";
+  if (message.includes("host.task_conflict")) return "taskConflict";
+  if (message.includes("host.task_unavailable")) return "taskUnavailable";
+  return null;
+}

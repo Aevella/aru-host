@@ -732,3 +732,39 @@ the full message collection or a replica's history basis. The latest-conversatio
 scheduler opens only the selected body. Evidence recovery still reads the
 authoritative ledgers and treats read failures separately from absence.
 See tests/conversation-inventory.test.mjs and tests/conversation-stream-storage.test.mjs.
+
+## Phone delegation, context and tool receipts
+
+A phone rule selects MCP connections by exact opaque connection ID. The
+executor and readers still require valid collaborator IDs. Validate the scope
+before touching credentials. A failed scope check leaves the same grant
+available for a corrected synchronization.
+
+A replica may carry the phone display zone. Resolve it at turn admission,
+falling back to the schedule zone and then explicitly unknown local time.
+The projection includes local timestamps in the history byte budget. Trigger
+scheduling and the full delivery basis remain unchanged. Execution history
+applies the same timestamp envelope handling as chat on read.
+
+The optional toolReceipts field records per-call status for the admitted turn.
+Missing terminal events are interrupted. An MCP error result records failure.
+Service-provided failure text may be sensitive. Preserve receipts across
+recovery without repeating the call. Older deliveries may lack this field.
+
+
+## Windows task admission and activation
+
+The Console inspects the exact root task through the bundled Windows control
+script before installation. The installer and installed control tool use the
+same Task Scheduler COM operations, independent of the ScheduledTasks module.
+Only a missing task permits fresh registration. Verify the single PowerShell
+action, runner and configuration before operating on an existing task. Denied
+inspection or a conflicting installation stops admission and leaves Console
+credentials alone. Stop still waits for task exit before native process cleanup.
+The current user, logon trigger, battery, restart and single-instance policy
+remain in force.
+
+Console tests and the synthetic PowerShell task admission fixture cover missing,
+ready, conflicting and denied results. The Windows installer smoke invokes the
+fixture before real installation. Live Windows registration, activation and
+rollback still require Windows acceptance.

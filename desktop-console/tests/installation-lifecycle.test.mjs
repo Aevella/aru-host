@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInstallationLifecycle } from '../src/installation-lifecycle.mjs';
+import { bootstrapFailureKey } from '../src/host-presentation.mjs';
 import { createWindowsPlatform } from '../src/platform/windows.mjs';
 function fixture() {
   const calls = []; let installed = false; let denied = true;
@@ -40,6 +41,24 @@ test('unreadable installation and wrong Host identity cannot authorize repair',a
 test('Windows service presence is independently checked and inspection errors are not absence',async()=>{
   let result='missing';const platform=createWindowsPlatform({homeDir:'/fixture',env:{},serviceName:'synthetic',credentialAccount:'home',fileExists:()=>true,
     execFile:async()=>{if(result==='denied')throw new Error('denied');return {stdout:result};}});
-  assert.equal(await platform.hostInstalled(),false);result='ready';assert.equal(await platform.hostInstalled(),true);
-  result='denied';await assert.rejects(platform.hostInstalled(),/denied/);
+  assert.equal(await platform.hostInstalled("HostCore"),false);result='ready';assert.equal(await platform.hostInstalled("HostCore"),true);
+  result='denied';await assert.rejects(platform.hostInstalled("HostCore"),/host.task_unavailable/);
+});
+
+test('Windows uses the bundled scheduler before installation and never repairs unreadable tasks',async()=>{
+  for (const [reason,key] of [["CouldNotAutoloadMatchingModule ScheduledTasks","taskUnavailable"],["host.task_conflict","taskConflict"]]) {
+    const f=fixture(), calls=[];
+    f.args.platform=createWindowsPlatform({homeDir:"/fixture",env:{},serviceName:"synthetic",credentialAccount:"home",
+      execFile:async(_,args)=>{calls.push(args);throw new Error("private-path "+reason);}});
+    await assert.rejects(createInstallationLifecycle(f.args).ensure(),error=>{
+      assert.equal(bootstrapFailureKey("host:bootstrap "+error.message),key);
+      assert.doesNotMatch(error.message,/private-path/);
+      return true;
+    });
+    assert.equal(calls.length,1);
+    assert.ok(calls[0][calls[0].indexOf("-File")+1].endsWith("aru-selfhostctl-windows.ps1"));
+    assert.equal(calls[0].at(-1),"task-inspect");
+  }
+  assert.equal(bootstrapFailureKey("host.state_unreadable"),"stateUnreadable");
+  assert.equal(bootstrapFailureKey("unauthorized"),null);
 });

@@ -1,5 +1,5 @@
 import { pollConversation, patchMessageRows, conversationRunning, submitConversationApproval } from "./conversation-sync.mjs";
-import { hostReleaseLabel, turnActions, driverGuidance, activeCollaborators } from "./host-presentation.mjs";
+import { bootstrapFailureKey, hostReleaseLabel, turnActions, driverGuidance, activeCollaborators } from "./host-presentation.mjs";
 import { containerSetupPanel, bindContainerSetup } from "./container-setup.mjs";
 import { connectionSettingsPanel, bindConnectionSettings } from "./connection-settings.mjs";
 const api = window.aruHost;
@@ -7,6 +7,8 @@ let currentConversationView;
 const locale = navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
 const copy = {
   zh: {
+    taskUnavailable: "Windows 无法访问或启动 Host 的计划任务。请检查“任务计划程序”服务是否正在运行，以及当前账户能否管理该任务，然后重试。无需重新配对。",
+    taskConflict: "Windows 中同名的计划任务指向其他安装目录。请核对 Aru Host 的安装位置后重试。已有任务已保留。",
     subtitle: "让电脑上的协作者持续在场", preparing: "正在准备 Aru Host", preparingDetail: "第一次打开会安装同版本后台服务，已有数据和回滚记录会原样保留。",
     overview: "总览", backups: "备份仓", mcp: "MCP", plugins: "插件", workspaces: "电脑文件夹", runtime: "运行环境", artifacts: "产物仓", collaborators: "电脑协作者",
     hostRunning: "Host Core 正在运行", refresh: "重新读取", retry: "重试", close: "关闭", cancel: "取消", confirm: "确认", save: "保存", create: "创建", delete: "删除", download: "下载", edit: "编辑", test: "测试", open: "打开",
@@ -27,6 +29,8 @@ const copy = {
     deleteCollaborator: "删除协作者", deleteCollaboratorDetail: "从列表移除这位电脑协作者，已有数据仍保留。请先将代手机执行交还手机，并停止正在运行的任务。", settings: "设置", toolAccess: "工具准入", allTools: "允许当前和未来全部工具", selectedTools: "只允许指定工具", toolNames: "工具名称，用逗号分隔", approveSession: "本次运行允许", archive: "归档", restore: "恢复", editSurface: "编辑页面", rollbackVersion: "回滚版本", newMemory: "添加记忆", newReference: "添加参考资料", recordTitle: "标题", recordContent: "内容", bundleEditUnavailable: "工程页面请回到它的电脑工作区编辑", consoleVersionNote: "由桌面 Console 发布", consoleRollbackNote: "由桌面 Console 回滚", uninstallHost: "移除这台电脑的 Host", uninstallHostDetail: "停止并移除当前用户的后台服务和设置，协作者、对话、页面与其他数据仍保留。", hostRemoved: "Host 已从当前用户移除，数据仍然保留。现在可以关闭窗口并卸载系统里的 Aru Host 应用。", enabled: "已启用", disabled: "未启用", thisConsole: "当前 Console",
   },
   en: {
+    taskUnavailable: "Windows could not access or start the Host task. Check that the Task Scheduler service is running and your account can manage the task, then retry. Pairing again is unnecessary.",
+    taskConflict: "A Windows task with this name points to a different installation. Check the Aru Host installation folder before retrying. The existing task was preserved.",
     subtitle: "Keep your computer-hosted collaborators present", preparing: "Preparing Aru Host", preparingDetail: "First launch installs the matching background service while preserving existing data and rollback history.",
     overview: "Overview", backups: "Backup Vault", mcp: "MCP", plugins: "Plugins", workspaces: "Computer Folders", runtime: "Runtime", artifacts: "Artifacts", collaborators: "Computer Collaborators",
     hostRunning: "Host Core is running", refresh: "Refresh", retry: "Retry", close: "Close", cancel: "Cancel", confirm: "Confirm", save: "Save", create: "Create", delete: "Delete", download: "Download", edit: "Edit", test: "Test", open: "Open",
@@ -708,8 +712,8 @@ function fieldHTML(field) {
 }
 
 function renderFailure(error) {
-  const stateUnreadable = error.message.includes("host.state_unreadable");
-  content.innerHTML = `<div class="failure-state"><div><div class="empty-symbol">!</div><h2>${esc(t("failureTitle"))}</h2><p>${esc(stateUnreadable ? t("stateUnreadable") : error.message)}</p><div class="head-actions">${stateUnreadable ? "" : `<button class="quiet-button" data-repair>${esc(t("repair"))}</button>`}<button class="primary-button" data-retry>${esc(t("retry"))}</button></div></div></div>`;
+  const failureKey = bootstrapFailureKey(error.message);
+  content.innerHTML = `<div class="failure-state"><div><div class="empty-symbol">!</div><h2>${esc(t("failureTitle"))}</h2><p>${esc(failureKey ? t(failureKey) : error.message)}</p><div class="head-actions">${failureKey ? "" : `<button class="quiet-button" data-repair>${esc(t("repair"))}</button>`}<button class="primary-button" data-retry>${esc(t("retry"))}</button></div></div></div>`;
   content.querySelector("[data-retry]").addEventListener("click", boot);
   content.querySelector("[data-repair]")?.addEventListener("click", async () => { try { await api.repairConnection(); await boot(); } catch (failure) { showToast(failure.message, true); } });
 }

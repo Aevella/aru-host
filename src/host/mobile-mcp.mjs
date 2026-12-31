@@ -4,6 +4,16 @@ import { createMobileMCPTransport } from "./mobile-mcp-transport.mjs";
 const STATUS_TOOL = "aru_mobile_mcp_status";
 const canonical = value => JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 const digest = value => createHash("sha256").update(value).digest("hex");
+// These are opaque phone configuration keys, including imported namespaced
+// IDs. Match the sealed connection exactly, without trimming or coercion.
+export function ruleMCPServerIds(value) {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.some(id => typeof id !== "string" || !id)) {
+    throw new Error("rule.mcpServerIds must be an array of nonempty MCP connection IDs");
+  }
+  return [...new Set(value)];
+}
+
 export function createMobileMCP({ secretStore, connect = createMobileMCPTransport() }) {
   const observations = new Map();
   const active = new Map();
