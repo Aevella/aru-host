@@ -44,25 +44,25 @@ try {
 
   # Register failure occurs before Core start: preserve data and allow the same
   # installer to succeed once the external permission condition is repaired.
-  $registrationProbe = Join-Path $baseRoot "registration-failure.ps1"
-  New-Item -ItemType Directory -Force -Path $baseRoot | Out-Null
-  $escapedInstaller = $installer.Replace("'", "''")
-  $escapedRoot = $baseRoot.Replace("'", "''")
-  $escapedSource = $selfhost.Replace("'", "''")
-  [IO.File]::WriteAllText($registrationProbe, @"
-# Load the ScheduledTasks functions before overriding one: otherwise module
-# auto-loading from New-ScheduledTaskAction replaces the injected function.
-Import-Module ScheduledTasks -ErrorAction Stop
-function global:Register-ScheduledTask {
-  [IO.File]::WriteAllText('$escapedRoot\registration-denied.marker', 'injected')
-  throw 'synthetic registration denied'
-}
-& '$escapedInstaller' -Instance '$Instance' -BaseRoot '$escapedRoot' -Port $Port -SourceDir '$escapedSource'
-"@)
+  # Inject at the COM registration boundary in a disposable payload. Keep
+  # task lookup, activation recovery and the next clean install unmodified.
+  $registrationSource = Join-Path $baseRoot "registration-failure"
+  New-Item -ItemType Directory -Force -Path $registrationSource | Out-Null
+  Get-ChildItem -LiteralPath $selfhost -File | Copy-Item -Destination $registrationSource
+  $taskTool = Join-Path $registrationSource "aru-selfhostctl-windows.ps1"
+  $toolText = [IO.File]::ReadAllText($taskTool)
+  $register = '$service.GetFolder("\").RegisterTaskDefinition($taskName, $definition, $flags, $user, $null, 3) | Out-Null'
+  if (!$toolText.Contains($register)) { throw "Task registration injection point not found" }
+  $denied = @'
+[IO.File]::WriteAllText((Join-Path $BaseRoot "registration-denied.marker"), "injected")
+  throw "synthetic registration denied"
+'@
+  [IO.File]::WriteAllText($taskTool, $toolText.Replace($register, $denied))
   $savedPreference = $ErrorActionPreference
   try {
     $ErrorActionPreference = "Continue"
-    $registrationOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $registrationProbe 2>&1
+    $registrationOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer `
+      -Instance $Instance -BaseRoot $baseRoot -Port $Port -SourceDir $registrationSource 2>&1
     $registrationCode = $LASTEXITCODE
   } finally { $ErrorActionPreference = $savedPreference }
   Check "registration denial was actually injected" (Test-Path (Join-Path $baseRoot "registration-denied.marker"))
