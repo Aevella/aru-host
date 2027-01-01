@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.39.5
+
+- Detect the Codex CLI bundled inside newer ChatGPT apps on macOS, including per-user installations. Compare it with other installed versions even when the background service has a limited PATH.
+- See [upgrade instructions](docs/releases/0.39.5.md).
+
 ## 0.39.4
 
 - Accept imported MCP connection identifiers in phone delegation rules while preserving reader checks.

@@ -40,12 +40,7 @@ const LOCAL_DRIVER_DEFINITIONS = [
       ]
       : [
         "codex",
-        "/Applications/ChatGPT.app/Contents/Resources/codex",
-        `${homedir()}/Applications/ChatGPT.app/Contents/Resources/codex`,
-        "/Applications/Codex.app/Contents/Resources/codex",
-        "/Applications/ChatGPT.app/Contents/Resources/codex",
-        `${homedir()}/Applications/ChatGPT.app/Contents/Resources/codex`,
-        `${homedir()}/Applications/Codex.app/Contents/Resources/codex`,
+        ...codexAppExecutableCandidates(),
         `${homedir()}/.local/bin/codex`,
         "/opt/homebrew/bin/codex",
         "/usr/local/bin/codex",
@@ -960,6 +955,14 @@ function driverExecutableCandidates(definition) {
     ? definition.discoverExecutableCandidates()
     : [];
   return [...new Set([...definition.executableCandidates, ...discovered])];
+}
+
+export function codexAppExecutableCandidates(homeDirectory = homedir()) {
+  return ["/Applications", `${homeDirectory}/Applications`].flatMap((root) => [
+    `${root}/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`,
+    `${root}/ChatGPT.app/Contents/Resources/codex`,
+    `${root}/Codex.app/Contents/Resources/codex`,
+  ]);
 }
 
 export function claudeDesktopExecutableCandidates(

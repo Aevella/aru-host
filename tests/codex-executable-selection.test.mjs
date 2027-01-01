@@ -52,3 +52,15 @@ test('npm-global and nvm installs are discovered outside a trimmed PATH, newest 
   assert.equal(select({ codex: versions.codex, ...Object.fromEntries(candidates.map((path) => [path, versions[path] ?? null])) }).executable,
     '/home/aru/.nvm/versions/node/v22.4.1/bin/codex');
 });
+test('nested ChatGPT CLI is discovered with a trimmed PATH and falls back when missing', async () => {
+  const candidates = selection.codexAppExecutableCandidates('/Users/example');
+  const legacy = '/Applications/Codex.app/Contents/Resources/codex';
+  for (const root of ['/Applications', '/Users/example/Applications']) {
+    const nested = root + '/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+    const probe = (file) => file === nested ? { status: 0, stdout: 'codex-cli 0.180.0-alpha.5.1' }
+      : file === legacy ? { status: 0, stdout: 'codex-cli 0.148.0-alpha.9' } : { status: 1 };
+    assert.equal(selectNewestCodex(candidates, probe).executable, nested);
+    assert.equal((await selectNewestCodexAsync(candidates, probe)).executable, nested);
+    assert.equal(selectNewestCodex(candidates, file => file === nested ? { status: 1 } : probe(file)).executable, legacy);
+  }
+});
